@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Akkumulátorról merülés közben 80, 60, 40 és 20%-nál értesítést küld.
+# Ha egyszerre több szintet is átlép (pl. alvás után), csak a legalacsonyabbat jelzi.
+
+BAT=/sys/class/power_supply/BAT0
+THRESHOLDS=(20 40 60 80)
+INTERVAL=30
+
+# A merülés közbeni eddigi legalacsonyabb töltöttség; a töltő bedugásakor nullázódik,
+# így a töltöttség kis ingadozása nem küld újra értesítést ugyanarról a szintről.
+lowest=""
+
+while true; do
+    status=$(<"$BAT/status")
+    capacity=$(<"$BAT/capacity")
+
+    if [[ $status == Discharging ]]; then
+        # A +1 miatt pontosan szinten állva (pl. 80%-on kihúzva) is jelez.
+        [[ -z $lowest ]] && lowest=$((capacity + 1))
+
+        if (( capacity < lowest )); then
+            sent=1
+            for threshold in "${THRESHOLDS[@]}"; do
+                if (( capacity <= threshold && threshold < lowest )); then
+                    notify-send -a "Akkumulátor" -t 8000 "Akkumulátor" "Töltöttség: ${capacity}%"
+                    sent=$?
+                    break
+                fi
+                sent=0
+            done
+            # Sikertelen küldésnél (pl. még nem fut az fnott) a következő körben újrapróbálja.
+            (( sent == 0 )) && lowest=$capacity
+        fi
+    else
+        lowest=""
+    fi
+
+    sleep "$INTERVAL"
+done

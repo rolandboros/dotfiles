@@ -1,0 +1,8 @@
+*.bak*
+*.log
+*.pre-restore
+__pycache__/
+.env
+*.key
+*.pem
+id_*

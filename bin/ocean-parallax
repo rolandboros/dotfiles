@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""Ocean Beach – a külső monitor (HDMI-A-1) háttere térbeli mélységgel és egy rossz neoncsővel.
+
+  * Egér-parallaxis: a kép egy mélységtérkép (Depth Anything V2) szerint rétegekre bomlik –
+    az út és a pálmák a kurzorral szemben, az ég és a távoli hotelek vele mozognak, mintha
+    ablakon néznél ki. Csak akkor rajzol, ha mozog valami, és ha a munkaterület üres
+    (lebegő ablakok mellett megy, csempézett/teljes képernyős ablak mögött nem).
+  * Pislákoló "hotel" felirat: a "t" gyakran rakoncátlankodik (néha percekre kialszik: "ho el"),
+    ritkán az egész felirat elsötétül, majd zümmögve visszagyullad.
+  * Zene alatt (Spotify lejátszik) a kép simán visszaáll az eredetire és a réteg eltűnik:
+    alatta az mpvpaper fut tovább az ocean-beat neonjaival és a dalszöveggel, változatlanul.
+
+  Háttér-rétegű (wlr-layer-shell, BACKGROUND) GTK4-ablak, közvetlen OpenGL ES 3 rajzolás
+  (a vice-viz mintájára). Textúrák: ~/.local/share/ocean-beach/parallax (build-maps.py készíti)
+  Ki/be: ocean-parallax-toggle (Super+Alt+P) – az állapot: ~/.config/ocean-beach/parallax
+  Hibakeresés: OCEAN_PARALLAX_DEBUG=1 ocean-parallax     Kézi teszt ablakban: ocean-parallax --window
+"""
+import ocean_player
+import os
+import sys
+
+LAYER_LIB = "/usr/lib/libgtk4-layer-shell.so"
+WINDOWED = "--window" in sys.argv
+if not WINDOWED and os.path.exists(LAYER_LIB) and LAYER_LIB not in os.environ.get("LD_PRELOAD", ""):
+    os.environ["LD_PRELOAD"] = (LAYER_LIB + " " + os.environ.get("LD_PRELOAD", "")).strip()
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+import collections
+import ctypes as C
+import json
+import math
+import random
+import signal
+import socket
+import subprocess
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+
+if not WINDOWED:
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+HOME = os.path.expanduser("~")
+SHARE = os.path.join(HOME, ".local/share/ocean-beach/parallax")
+STATE_FILE = os.path.join(HOME, ".config/ocean-beach/parallax")
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PID_FILE = os.path.join(RUN, "ocean-parallax.pid")
+OUTPUT = os.environ.get("OCEAN_PARALLAX_OUTPUT", "HDMI-A-1")
+DEBUG = bool(os.environ.get("OCEAN_PARALLAX_DEBUG"))
+DIRECT = os.environ.get("OCEAN_PARALLAX_DIRECT") == "1"   # 1: közvetlenül a GTK pufferébe (mérve lassabb)
+FORCE_FILE = os.path.join(RUN, "ocean-parallax.force")     # csak hibakereső módban
+IMG_W, IMG_H = 3840, 2160
+
+
+def log(*a):
+    if DEBUG:
+        print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+
+
+def enabled_setting():
+    try:
+        with open(STATE_FILE) as f:
+            return f.read().strip() != "off"
+    except OSError:
+        return True
+
+
+# ---------------------------------------------------------------- Hyprland IPC
+
+HYPR_SOCK = os.path.join(RUN, "hypr", os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", ""), ".socket.sock")
+
+
+def hypr(cmd):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.3)
+    try:
+        s.connect(HYPR_SOCK)
+        s.sendall(cmd.encode())
+        out = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+        return out.decode(errors="replace")
+    except OSError:
+        return ""
+    finally:
+        s.close()
+
+
+def cursor_pos():
+    try:
+        x, y = hypr("cursorpos").split(",")
+        return float(x), float(y)
+    except ValueError:
+        return None
+
+
+def mpvpaper_pid(output):
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % d, "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        if args and os.path.basename(args[0]) == b"mpvpaper" and output.encode() in args:
+            return int(d)
+    return None
+
+
+class World(threading.Thread):
+    """Lassan változó állapot háttérszálon (4×/mp): a monitor helye, takarják-e ablakok,
+    szól-e a zene, és melyik mpvpaper fut alattunk."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.rect = None          # (x, y, w, h) logikai pixelben
+        self.covered = False
+        self.playing = False
+        self.paper_pid = None
+        self.ready = threading.Event()
+
+    def run(self):
+        last_paper = 0.0
+        while True:
+            try:
+                self.update(time.time() - last_paper > 2)
+            except Exception as e:     # noqa: BLE001 – a figyelés soha ne álljon le
+                log("world hiba:", e)
+            if time.time() - last_paper > 2:
+                last_paper = time.time()
+            self.ready.set()
+            time.sleep(0.25)
+
+    def update(self, check_paper):
+        mons = json.loads(hypr("j/monitors") or "[]")
+        mon = next((m for m in mons if m.get("name") == OUTPUT), None)
+        if mon is None:
+            self.rect = None
+        else:
+            sc = mon.get("scale") or 1.0
+            self.rect = (mon["x"], mon["y"], mon["width"] / sc, mon["height"] / sc)
+            ws = mon.get("activeWorkspace", {}).get("id")
+            special = (mon.get("specialWorkspace") or {}).get("id")
+            clients = json.loads(hypr("j/clients") or "[]")
+            self.covered = bool(special) or any(
+                c.get("workspace", {}).get("id") == ws and c.get("mapped", True) and not c.get("hidden")
+                and (not c.get("floating") or c.get("fullscreen")) for c in clients)
+        self.n = getattr(self, "n", 0) + 1
+        if self.n % 3 == 1:                                # a Spotify-t elég ~1 mp-enként kérdezni
+            try:
+                st = subprocess.run(["playerctl", "-p", ocean_player.active_player(), "status"], capture_output=True,
+                                    text=True, timeout=1).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                st = ""
+            self.playing = st == "Playing"
+        if check_paper:
+            self.paper_pid = mpvpaper_pid(OUTPUT)
+
+
+# ---------------------------------------------------------------- a rossz neoncső
+
+class Flicker:
+    """Időzített kulcskockák két csatornára: 'f' = az egész felirat, 't' = a "t" betű.
+    Érték: 0 = ég, 1 = teljesen sötét (köztes: zümmögő, gyenge fény)."""
+    def __init__(self):
+        now = time.time()
+        self.keys = collections.deque()
+        self.target = {"f": 0.0, "t": 0.0}
+        self.val = {"f": 0.0, "t": 0.0}
+        self.next_t = now + random.uniform(3, 8)
+        self.next_f = now + random.uniform(30, 70)
+
+    def _stutter(self, ch, t, n, end):
+        """n gyors ki-be kapcsolás, a végén 'end' állapot; visszaadja a befejezés idejét."""
+        off = True
+        for _ in range(n):
+            self.keys.append((t, ch, random.choice((1.0, 1.0, 1.0, 0.75)) if off else
+                              random.choice((0.0, 0.0, 0.3))))
+            t += random.uniform(0.03, 0.15) if off else random.uniform(0.04, 0.25)
+            off = not off
+        self.keys.append((t, ch, end))
+        return t
+
+    def step(self, now, dt):
+        if not self.keys:
+            if now >= self.next_t:
+                t = now
+                if random.random() < 0.12:                       # a "t" kiég egy időre: "ho el"
+                    t = self._stutter("t", t, random.randint(3, 7), 1.0)
+                    t += random.uniform(20, 90)
+                    self._stutter("t", t, random.randint(4, 9), 0.0)
+                else:
+                    self._stutter("t", t, random.randint(2, 8), 0.0)
+                self.next_t = now + random.uniform(6, 25)
+            elif now >= self.next_f:
+                t = self._stutter("f", now, random.randint(2, 5), 0.0)
+                if random.random() < 0.5:                        # áramszünet, aztán zümmögve visszajön
+                    self.keys.append((t, "f", 1.0))
+                    t += random.uniform(0.8, 2.5)
+                    self._stutter("f", t, random.randint(3, 8), 0.0)
+                self.next_f = now + random.uniform(40, 120)
+                self.next_t = max(self.next_t, t + 3)
+        while self.keys and self.keys[0][0] <= now:
+            _, ch, v = self.keys.popleft()
+            self.target[ch] = v
+        for ch in ("f", "t"):
+            v, tg = self.val[ch], self.target[ch]
+            tau = 0.010 if tg > v else 0.035                     # kialszik: azonnal, felgyullad: kicsit lassabban
+            self.val[ch] = tg if abs(tg - v) < 0.004 else v + (tg - v) * (1 - math.exp(-dt / tau))
+
+    def busy(self, now):
+        """Most vagy a következő ~50 ms-ban változik-e a fény."""
+        if any(abs(self.val[c] - self.target[c]) > 0 for c in "ft"):
+            return True
+        return bool(self.keys) and self.keys[0][0] <= now + 0.05
+
+    def reset(self):
+        self.keys.clear()
+        self.target = {"f": 0.0, "t": 0.0}
+        self.val = {"f": 0.0, "t": 0.0}
+
+
+# ---------------------------------------------------------------- OpenGL ES (ctypes)
+
+GL = C.CDLL("libGLESv2.so.2")
+_sig = {
+    "glCreateShader": (C.c_uint, [C.c_uint]),
+    "glShaderSource": (None, [C.c_uint, C.c_int, C.POINTER(C.c_char_p), C.c_void_p]),
+    "glCompileShader": (None, [C.c_uint]),
+    "glGetShaderiv": (None, [C.c_uint, C.c_uint, C.POINTER(C.c_int)]),
+    "glGetShaderInfoLog": (None, [C.c_uint, C.c_int, C.c_void_p, C.c_char_p]),
+    "glCreateProgram": (C.c_uint, []),
+    "glAttachShader": (None, [C.c_uint, C.c_uint]),
+    "glLinkProgram": (None, [C.c_uint]),
+    "glGetProgramiv": (None, [C.c_uint, C.c_uint, C.POINTER(C.c_int)]),
+    "glGetProgramInfoLog": (None, [C.c_uint, C.c_int, C.c_void_p, C.c_char_p]),
+    "glUseProgram": (None, [C.c_uint]),
+    "glGenBuffers": (None, [C.c_int, C.POINTER(C.c_uint)]),
+    "glBindBuffer": (None, [C.c_uint, C.c_uint]),
+    "glBufferData": (None, [C.c_uint, C.c_ssize_t, C.c_void_p, C.c_uint]),
+    "glGenVertexArrays": (None, [C.c_int, C.POINTER(C.c_uint)]),
+    "glBindVertexArray": (None, [C.c_uint]),
+    "glGetAttribLocation": (C.c_int, [C.c_uint, C.c_char_p]),
+    "glEnableVertexAttribArray": (None, [C.c_uint]),
+    "glVertexAttribPointer": (None, [C.c_uint, C.c_int, C.c_uint, C.c_ubyte, C.c_int, C.c_void_p]),
+    "glGetUniformLocation": (C.c_int, [C.c_uint, C.c_char_p]),
+    "glUniform1i": (None, [C.c_int, C.c_int]),
+    "glUniform1f": (None, [C.c_int, C.c_float]),
+    "glUniform2f": (None, [C.c_int, C.c_float, C.c_float]),
+    "glUniform4f": (None, [C.c_int, C.c_float, C.c_float, C.c_float, C.c_float]),
+    "glGenTextures": (None, [C.c_int, C.POINTER(C.c_uint)]),
+    "glActiveTexture": (None, [C.c_uint]),
+    "glBindTexture": (None, [C.c_uint, C.c_uint]),
+    "glTexParameteri": (None, [C.c_uint, C.c_uint, C.c_int]),
+    "glTexImage2D": (None, [C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p]),
+    "glPixelStorei": (None, [C.c_uint, C.c_int]),
+    "glViewport": (None, [C.c_int, C.c_int, C.c_int, C.c_int]),
+    "glDrawArrays": (None, [C.c_uint, C.c_int, C.c_int]),
+    "glGetIntegerv": (None, [C.c_uint, C.POINTER(C.c_int)]),
+    "glFinish": (None, []),
+    "glGenFramebuffers": (None, [C.c_int, C.POINTER(C.c_uint)]),
+    "glBindFramebuffer": (None, [C.c_uint, C.c_uint]),
+    "glFramebufferTexture2D": (None, [C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int]),
+    "glDeleteTextures": (None, [C.c_int, C.POINTER(C.c_uint)]),
+}
+for _n, (_r, _a) in _sig.items():
+    _f = getattr(GL, _n)
+    _f.restype, _f.argtypes = _r, _a
+GL_VERTEX_SHADER, GL_FRAGMENT_SHADER = 0x8B31, 0x8B30
+GL_COMPILE_STATUS, GL_LINK_STATUS = 0x8B81, 0x8B82
+GL_ARRAY_BUFFER, GL_STATIC_DRAW, GL_FLOAT, GL_TRIANGLES = 0x8892, 0x88E4, 0x1406, 4
+GL_TEXTURE_2D, GL_TEXTURE0, GL_RGBA, GL_UNSIGNED_BYTE = 0x0DE1, 0x84C0, 0x1908, 0x1401
+GL_MIN, GL_MAG, GL_WRAP_S, GL_WRAP_T = 0x2801, 0x2800, 0x2802, 0x2803
+GL_LINEAR, GL_CLAMP = 0x2601, 0x812F
+GL_UNPACK_ALIGNMENT = 0x0CF5
+GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_BINDING, GL_VIEWPORT = 0x8D40, 0x8CE0, 0x8CA6, 0x0BA2
+
+VS = b"""#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }"""
+
+# a kész kép átmásolása a GTK pufferébe (tört skálánál az nagyobb a valódi kijelzőnél)
+BLIT_FS = b"""#version 300 es
+precision mediump float;
+uniform sampler2D uSrc; uniform vec2 uRes; out vec4 o;
+void main(){ o = vec4(texture(uSrc, gl_FragCoord.xy / uRes).rgb, 1.); }"""
+
+
+def gl_shader(kind, src):
+    sh = GL.glCreateShader(kind)
+    GL.glShaderSource(sh, 1, (C.c_char_p * 1)(src), None)
+    GL.glCompileShader(sh)
+    ok = C.c_int()
+    GL.glGetShaderiv(sh, GL_COMPILE_STATUS, C.byref(ok))
+    if not ok.value:
+        buf = C.create_string_buffer(8192)
+        GL.glGetShaderInfoLog(sh, 8192, None, buf)
+        raise RuntimeError("shader: " + buf.value.decode(errors="replace"))
+    return sh
+
+
+def gl_program(vs, fs):
+    prog = GL.glCreateProgram()
+    GL.glAttachShader(prog, gl_shader(GL_VERTEX_SHADER, vs))
+    GL.glAttachShader(prog, gl_shader(GL_FRAGMENT_SHADER, fs))
+    GL.glLinkProgram(prog)
+    ok = C.c_int()
+    GL.glGetProgramiv(prog, GL_LINK_STATUS, C.byref(ok))
+    if not ok.value:
+        buf = C.create_string_buffer(8192)
+        GL.glGetProgramInfoLog(prog, 8192, None, buf)
+        raise RuntimeError("link: " + buf.value.decode(errors="replace"))
+    return prog
+
+
+def gl_texture(unit, w, h, data):
+    t = C.c_uint()
+    GL.glGenTextures(1, C.byref(t))
+    GL.glActiveTexture(GL_TEXTURE0 + unit)
+    GL.glBindTexture(GL_TEXTURE_2D, t.value)
+    GL.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+    GL.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data)
+    for k, v in ((GL_MIN, GL_LINEAR), (GL_MAG, GL_LINEAR), (GL_WRAP_S, GL_CLAMP), (GL_WRAP_T, GL_CLAMP)):
+        GL.glTexParameteri(GL_TEXTURE_2D, k, v)
+    return t.value
+
+
+def load_rgba(name):
+    """PNG → (szélesség, magasság, RGBA bájtok) – egyszer töltjük be, újrarajzoláskor csak feltöltjük."""
+    pb = GdkPixbuf.Pixbuf.new_from_file(os.path.join(SHARE, name))
+    if not pb.get_has_alpha():
+        pb = pb.add_alpha(False, 0, 0, 0)
+    w, h, rs = pb.get_width(), pb.get_height(), pb.get_rowstride()
+    px = pb.get_pixels()
+    if rs != w * 4:
+        px = b"".join(px[y * rs:y * rs + w * 4] for y in range(h))
+    return w, h, px
+
+
+def find_monitor(name):
+    mons = Gdk.Display.get_default().get_monitors()
+    for i in range(mons.get_n_items()):
+        m = mons.get_item(i)
+        if m.get_connector() == name:
+            return m
+    return None
+
+
+def damp(x, target, tau, dt):
+    return target + (x - target) * math.exp(-dt / tau)
+
+
+# ---------------------------------------------------------------- az ablak
+
+class Parallax:
+    def __init__(self, app, world):
+        self.app, self.world = app, world
+        self.enabled = enabled_setting()
+        self.flicker = Flicker()
+        self.m = [0.0, 0.0]            # simított egérhelyzet
+        self.mt = [0.0, 0.0]           # cél
+        self.amt, self.amt_t = 0.0, 0.0
+        self.win = self.area = self.prog = None
+        self.tick_id = None
+        self.last_ft = None
+        self.paper_pid = None
+        self.stats = [0, 0.0, time.time()]
+        with open(os.path.join(SHARE, "hotel_rect.txt")) as f:
+            x, y, w, h = (int(v) for v in f.read().split())
+        self.hotel_rect = (x / IMG_W, y / IMG_H, w / IMG_W, h / IMG_H)
+        self.tex_data = {n: load_rgba(f) for n, f in
+                         (("img", "frame.png"), ("depth", "depth.png"), ("hotel", "hotel_mask.png"))}
+        GLib.timeout_add(16, self.poll)
+
+    # --- ablak létrehozása / eltüntetése
+    def show(self):
+        if self.win is not None:
+            return
+        mon = None if WINDOWED else find_monitor(OUTPUT)
+        if not WINDOWED and mon is None:
+            return
+        win = Gtk.ApplicationWindow(application=self.app, title="Ocean Beach Parallax")
+        if WINDOWED:
+            win.set_default_size(1280, 720)
+        else:
+            LayerShell.init_for_window(win)
+            LayerShell.set_layer(win, LayerShell.Layer.BACKGROUND)
+            LayerShell.set_namespace(win, "ocean-parallax")
+            for e in (LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT, LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM):
+                LayerShell.set_anchor(win, e, True)
+            LayerShell.set_exclusive_zone(win, -1)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+            LayerShell.set_monitor(win, mon)
+        area = Gtk.GLArea()
+        area.set_allowed_apis(Gdk.GLAPI.GLES)
+        area.set_required_version(3, 0)
+        area.set_auto_render(False)
+        area.connect("realize", self.on_realize)
+        area.connect("unrealize", self.on_unrealize)
+        area.connect("render", self.on_render)
+        win.set_child(area)
+        self.win, self.area = win, area
+        self.amt = 0.0                 # az első kocka pontosan az mpvpaper képe: nincs ugrás
+        self.paper_pid = self.world.paper_pid
+        win.present()
+        log("megjelenik")
+
+    def hide(self):
+        if self.win is None:
+            return
+        self.stop_ticking()
+        win, self.win, self.area, self.prog = self.win, None, None, None
+        win.destroy()
+        self.flicker.reset()
+        log("eltűnik")
+
+    # --- GL
+    def on_realize(self, area):
+        area.make_current()
+        if area.get_error():
+            log("GL hiba:", area.get_error())
+            return
+        with open(os.path.join(SHARE, "parallax.frag"), "rb") as f:
+            prog = gl_program(VS, f.read())
+        self.blit = gl_program(VS, BLIT_FS)
+        GL.glUseProgram(self.blit)
+        GL.glUniform1i(GL.glGetUniformLocation(self.blit, b"uSrc"), 3)
+        self.blit_res = GL.glGetUniformLocation(self.blit, b"uRes")
+        self.fbo, self.fbo_tex, self.fbo_size = None, None, (0, 0)
+        GL.glUseProgram(prog)
+        vao, vbo = C.c_uint(), C.c_uint()
+        GL.glGenVertexArrays(1, C.byref(vao))
+        GL.glBindVertexArray(vao.value)
+        GL.glGenBuffers(1, C.byref(vbo))
+        GL.glBindBuffer(GL_ARRAY_BUFFER, vbo.value)
+        tri = (C.c_float * 6)(-1, -1, 3, -1, -1, 3)
+        GL.glBufferData(GL_ARRAY_BUFFER, C.sizeof(tri), tri, GL_STATIC_DRAW)
+        pl = GL.glGetAttribLocation(prog, b"p")
+        GL.glEnableVertexAttribArray(pl)
+        GL.glVertexAttribPointer(pl, 2, GL_FLOAT, 0, 0, None)
+        self.vao = vao.value
+        self.loc = {n: GL.glGetUniformLocation(prog, n.encode())
+                    for n in ("uImg", "uDepth", "uHotel", "uRes", "uM", "uAmt", "uFl", "uHotelRect")}
+        self.tex = {}
+        for unit, n in enumerate(("img", "depth", "hotel")):
+            self.tex[n] = gl_texture(unit, *self.tex_data[n])
+        GL.glUniform1i(self.loc["uImg"], 0)
+        GL.glUniform1i(self.loc["uDepth"], 1)
+        GL.glUniform1i(self.loc["uHotel"], 2)
+        GL.glUniform4f(self.loc["uHotelRect"], *self.hotel_rect)
+        self.prog = prog
+        area.queue_render()
+        self.start_ticking()
+
+    def on_unrealize(self, area):
+        self.prog = None
+        self.stop_ticking()
+
+    def make_fbo(self, w, h):
+        if self.fbo_tex:
+            GL.glDeleteTextures(1, C.byref(C.c_uint(self.fbo_tex)))
+        self.fbo_tex = gl_texture(3, w, h, None)
+        if self.fbo is None:
+            f = C.c_uint()
+            GL.glGenFramebuffers(1, C.byref(f))
+            self.fbo = f.value
+        GL.glBindFramebuffer(GL_FRAMEBUFFER, self.fbo)
+        GL.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.fbo_tex, 0)
+        self.fbo_size = (w, h)
+
+    def on_render(self, area, ctx):
+        if not self.prog:
+            return False
+        t0 = time.perf_counter()
+        vp = (C.c_int * 4)()
+        GL.glGetIntegerv(GL_VIEWPORT, vp)
+        gtk_fbo = C.c_int()
+        GL.glGetIntegerv(GL_FRAMEBUFFER_BINDING, C.byref(gtk_fbo))
+        try:
+            fs = area.get_native().get_surface().get_scale()
+        except Exception:      # noqa: BLE001
+            fs = area.get_scale_factor()
+        w, h = round(area.get_width() * fs), round(area.get_height() * fs)    # valódi kijelzőpixelek
+        direct = DIRECT or (vp[2], vp[3]) == (w, h)
+        if direct:
+            w, h = vp[2], vp[3]
+        if not direct and self.fbo_size != (w, h):
+            self.make_fbo(w, h)
+            log("rajzolás %dx%d, GTK puffer %dx%d" % (w, h, vp[2], vp[3]))
+        GL.glBindFramebuffer(GL_FRAMEBUFFER, gtk_fbo.value if direct else self.fbo)
+        GL.glViewport(0, 0, w, h)
+        GL.glUseProgram(self.prog)
+        GL.glBindVertexArray(self.vao)
+        for unit, n in enumerate(("img", "depth", "hotel")):
+            GL.glActiveTexture(GL_TEXTURE0 + unit)
+            GL.glBindTexture(GL_TEXTURE_2D, self.tex[n])
+        L = self.loc
+        GL.glUniform2f(L["uRes"], float(w), float(h))
+        GL.glUniform2f(L["uM"], self.m[0], self.m[1])
+        GL.glUniform1f(L["uAmt"], self.amt)
+        GL.glUniform2f(L["uFl"], self.flicker.val["f"], self.flicker.val["t"])
+        GL.glDrawArrays(GL_TRIANGLES, 0, 3)
+        if not direct:
+            GL.glBindFramebuffer(GL_FRAMEBUFFER, gtk_fbo.value)
+            GL.glViewport(vp[0], vp[1], vp[2], vp[3])
+            GL.glUseProgram(self.blit)
+            GL.glActiveTexture(GL_TEXTURE0 + 3)
+            GL.glBindTexture(GL_TEXTURE_2D, self.fbo_tex)
+            GL.glUniform2f(self.blit_res, float(vp[2]), float(vp[3]))
+            GL.glDrawArrays(GL_TRIANGLES, 0, 3)
+        GL.glFinish()          # kész képet adunk a kompozitornak – egyenletes 60 fps
+        if DEBUG:
+            st = self.stats
+            st[0] += 1
+            st[1] = max(st[1], (time.perf_counter() - t0) * 1000)
+            if time.time() - st[2] > 2:
+                log("%d kocka/2 mp, leglassabb %.1f ms, m=(%.2f, %.2f) amt=%.2f fl=%.2f/%.2f" % (
+                    st[0], st[1], self.m[0], self.m[1], self.amt, self.flicker.val["f"], self.flicker.val["t"]))
+                self.stats = [0, 0.0, time.time()]
+        return True
+
+    # --- időzítés
+    def start_ticking(self):
+        if self.tick_id is None and self.prog and self.area is not None:
+            self.last_ft = None
+            self.tick_id = self.area.add_tick_callback(self.on_tick)
+
+    def stop_ticking(self):
+        if self.tick_id is not None and self.area is not None:
+            self.area.remove_tick_callback(self.tick_id)
+        self.tick_id = None
+
+    def settled(self, now):
+        return (abs(self.m[0] - self.mt[0]) < 5e-4 and abs(self.m[1] - self.mt[1]) < 5e-4
+                and abs(self.amt - self.amt_t) < 1e-3 and not self.flicker.busy(now))
+
+    def on_tick(self, widget, clock):
+        ft = clock.get_frame_time() / 1e6
+        dt = 1 / 60 if self.last_ft is None else min(0.05, max(0.001, ft - self.last_ft))
+        self.last_ft = ft
+        now = time.time()
+        tau = 0.22 if self.mt != [0.0, 0.0] else 0.6       # a monitorról lemenve lassan áll vissza
+        self.m = [damp(self.m[i], self.mt[i], tau, dt) for i in (0, 1)]
+        self.amt = damp(self.amt, self.amt_t, 0.3, dt)
+        self.flicker.step(now, dt)
+        if self.settled(now):
+            self.m, self.amt = list(self.mt), self.amt_t
+            self.area.queue_render()
+            self.tick_id = None
+            return GLib.SOURCE_REMOVE
+        if not self.world.covered:
+            self.area.queue_render()
+        return GLib.SOURCE_CONTINUE
+
+    def poll(self):
+        """60×/mp: egér + állapotgép (megjelenés, zene, takarás, mpvpaper-csere)."""
+        w = self.world
+        now = time.time()
+        want = self.enabled and not w.playing and w.rect is not None
+        if want and self.win is None:
+            self.show()
+        elif self.win is not None and w.paper_pid != self.paper_pid and w.paper_pid is not None:
+            log("új mpvpaper alattunk – újra fölé kerülünk")
+            self.hide()                                   # a következő körben fölötte jelenünk meg
+            return True
+        if self.win is None:
+            return True
+        if not want:
+            self.amt_t = 0.0                              # vissza az eredeti képre, aztán eltűnünk
+            self.mt = [0.0, 0.0]
+            if self.amt < 0.003 or w.rect is None:
+                self.hide()
+                return True
+            self.start_ticking()
+            return True
+        self.amt_t = 1.0
+        self.pn = getattr(self, "pn", 0) + 1
+        idle = now - getattr(self, "last_move", 0) > 1.5
+        if not w.covered and not (idle and self.pn % 3):    # nyugalomban csak ~20×/mp nézzük az egeret
+            c = cursor_pos() if not WINDOWED else None
+            if c != getattr(self, "last_c", None):
+                self.last_c, self.last_move = c, now
+            x, y, ww, hh = w.rect
+            if c and x <= c[0] < x + ww and y <= c[1] < y + hh:
+                self.mt = [max(-1.0, min(1.0, (c[0] - x) / ww * 2 - 1)),
+                           max(-1.0, min(1.0, (c[1] - y) / hh * 2 - 1))]
+            else:
+                self.mt = [0.0, 0.0]
+        if DEBUG and os.path.exists(FORCE_FILE):           # teszt: "mx my f t" a fájlból
+            try:
+                with open(FORCE_FILE) as f:
+                    mx, my, ff, tt = (float(v) for v in f.read().split())
+                self.mt = [mx, my]
+                self.flicker.keys.clear()
+                self.flicker.target = {"f": ff, "t": tt}
+                self.flicker.next_t = self.flicker.next_f = now + 3600
+            except (OSError, ValueError):
+                pass
+        self.flicker.step(now, 0.0)
+        if not self.settled(now):
+            self.start_ticking()
+        return True
+
+    def toggle(self):
+        self.enabled = not self.enabled
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        with open(STATE_FILE, "w") as f:
+            f.write("on\n" if self.enabled else "off\n")
+        log("bekapcsolva" if self.enabled else "kikapcsolva")
+        return GLib.SOURCE_CONTINUE
+
+
+def single_instance():
+    try:
+        with open(PID_FILE) as f:
+            old = int(f.read().strip())
+        if old != os.getpid():
+            with open("/proc/%d/cmdline" % old, "rb") as f:
+                if b"ocean-parallax" in f.read():
+                    os.kill(old, signal.SIGTERM)
+                    time.sleep(0.3)
+    except (OSError, ValueError):
+        pass
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+
+def main():
+    single_instance()
+    world = World()
+    world.start()
+    world.ready.wait(3)
+    app = Gtk.Application(application_id="hu.oceanbeach.parallax", flags=Gio.ApplicationFlags.NON_UNIQUE)
+    holder = []
+
+    def activate(a):
+        a.hold()                                         # ablak nélkül is fusson (zene alatt nincs ablak)
+        holder.append(Parallax(a, world))
+
+    app.connect("activate", activate)
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        sig_add = GLibUnix.signal_add
+    except (ValueError, ImportError):
+        sig_add = GLib.unix_signal_add
+    sig_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: app.quit() or False)
+    sig_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: app.quit() or False)
+    sig_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: bool(holder) and holder[0].toggle())
+    try:
+        app.run([sys.argv[0]])
+    finally:
+        try:
+            with open(PID_FILE) as f:
+                if int(f.read().strip()) == os.getpid():
+                    os.unlink(PID_FILE)
+        except (OSError, ValueError):
+            pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+[Unit]
+Description=Akkumulátor-töltöttség értesítések merülés közben
+
+[Service]
+ExecStart=%h/.local/bin/battery-notify
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

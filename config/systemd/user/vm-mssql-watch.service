@@ -1,0 +1,10 @@
+[Unit]
+Description=SQL Server indítása/leállítása a Windows VM-mel együtt
+
+[Service]
+ExecStart=%h/.local/bin/vm-mssql-watch.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

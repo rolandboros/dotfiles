@@ -1,0 +1,5 @@
+#!/bin/sh
+export WINEPREFIX="$HOME/.local/share/wineprefixes/gtavc"
+export WINEDEBUG=-all
+cd "/home/Roland/Main/Jatekok/Vice City" || exit 1
+exec wine gta-vc.exe "$@"

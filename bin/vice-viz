@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""Vice City – zenére reagáló háttér a laptop (eDP-1) kijelzőjén, egyetlen képből.
+
+  * Háttér-rétegű (wlr-layer-shell, BACKGROUND) GTK4-ablak, benne közvetlen OpenGL (GLES 3) rajzolás,
+    a kijelző képfrissítéséhez igazítva (GDK frame clock) – nincs böngészőmotor, nem akad.
+    Shader: ~/.local/share/ocean-beach/vice/vice.frag, kép: vice_city_rear.jpg
+  * Hatások: az autó halad (az út és a tócsák áramlanak, a táj elmosódva suhan), rózsaszín neon alul,
+    villámok az égen és a tócsákban, villogó "Vice City" tábla, a hátsó lámpák sávja Winamp-szerűen
+    rezeg (24 frekvenciasáv), dalszöveg alul.
+  * A Spotify saját hangfolyamát elemzi (parec --monitor-stream); az ocean-beat.py késleltetett
+    kimenetét (ocean_delay, ~140 ms) figyelembe veszi. Finomhangolás: ~/.config/ocean-beach/viz_offset_ms
+  * Ha nem szól zene, a kép megáll, nem rajzol (nem eszi az akkut).
+
+Indítás: video-wallpaper.sh (ha ~/.config/ocean-beach/wall_mode = vice); váltás: vice-viz-toggle (Super+Alt+V)
+Kézi teszt ablakban: vice-viz --window      Hibakeresés: VICE_VIZ_DEBUG=1 vice-viz
+"""
+import os
+import sys
+
+LAYER_LIB = "/usr/lib/libgtk4-layer-shell.so"
+WINDOWED = "--window" in sys.argv
+if not WINDOWED and os.path.exists(LAYER_LIB) and LAYER_LIB not in os.environ.get("LD_PRELOAD", ""):
+    os.environ["LD_PRELOAD"] = (LAYER_LIB + " " + os.environ.get("LD_PRELOAD", "")).strip()
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+import collections
+import ctypes as C
+import importlib.machinery
+import importlib.util
+import json
+import multiprocessing as mp
+import math
+import random
+import select
+import signal
+import subprocess
+import threading
+import time
+
+import cairo
+import numpy as np
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+
+if not WINDOWED:
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+HOME = os.path.expanduser("~")
+SHARE = os.path.join(HOME, ".local/share/ocean-beach/vice")
+CONF = os.path.join(HOME, ".config/ocean-beach")
+DELAY_FILE = os.path.join(CONF, "delay_ms")
+OFFSET_FILE = os.path.join(CONF, "viz_offset_ms")
+PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "vice-viz.pid")
+OUTPUT = os.environ.get("VICE_VIZ_OUTPUT", "eDP-1")
+DELAY_SINK = "ocean_delay"
+RATE, HOP, FFT_N = 22050, 128, 1024
+NB = 24                       # spektrumsávok (= rezgő sorok a hátsó lámpák sávjában)
+RENDER_LATENCY = 0.03         # rajzolás + kompozitor (mp)
+IMG_W, IMG_H = 2000, 1116
+DEBUG = os.environ.get("VICE_VIZ_DEBUG") == "1"
+
+
+def log(*a):
+    if DEBUG:
+        print("[vice-viz]", *a, file=sys.stderr, flush=True)
+
+
+def read_int(path, default):
+    try:
+        with open(path) as f:
+            return int(float(f.read().strip()))
+    except (OSError, ValueError):
+        return default
+
+
+def load_lyrics_module():
+    path = os.path.join(HOME, ".local/bin/ocean-lyrics.py")
+    loader = importlib.machinery.SourceFileLoader("ocean_lyrics", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ocean_lyrics", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+LY = load_lyrics_module()
+
+
+# ---------------------------------------------------------------- hangelemzés
+
+class Onset:
+    def __init__(self, bins, hist=4):
+        self.bins, self.hist_n, self.hist, self.peak = bins, hist, [], 1e-9
+
+    def __call__(self, spec, dt):
+        e = float(np.mean(spec[self.bins] ** 2))
+        self.hist.append(e)
+        if len(self.hist) > self.hist_n:
+            self.hist.pop(0)
+        f = max(0.0, e - min(self.hist))
+        self.peak = max(f, self.peak * math.exp(-dt / 5.0), 1e-9)
+        return f / self.peak
+
+
+class Level:
+    def __init__(self, bins, rate=0.35, span=0.6):
+        self.bins, self.rate, self.span, self.lo, self.hi = bins, rate, span, None, None
+
+    def __call__(self, spec, dt):
+        v = math.log10(float(np.mean(spec[self.bins] ** 2)) + 1e-12)
+        if self.lo is None:
+            self.lo, self.hi = v - 1.0, v
+        self.hi = max(v, self.hi - dt * self.rate)
+        self.lo = min(v, self.lo + dt * self.rate)
+        if self.hi - self.lo < self.span:
+            self.lo = self.hi - self.span
+        return max(0.0, min(1.0, (v - self.lo) / (self.hi - self.lo)))
+
+
+class Spectrum:
+    """24 logaritmikus sáv 40 Hz–10 kHz, sávonként a saját csúcsához mérve (dB-skála)."""
+    def __init__(self, freqs):
+        edges = np.geomspace(40, 10000, NB + 1)
+        self.bands = []
+        for i in range(NB):
+            idx = np.where((freqs >= edges[i]) & (freqs < edges[i + 1]))[0]
+            if len(idx) == 0:
+                idx = np.array([int(np.argmin(np.abs(freqs - edges[i])))])
+            self.bands.append(idx)
+        self.peak = np.full(NB, -6.0)
+        self.env = np.zeros(NB)
+
+    def __call__(self, spec, dt):
+        db = np.array([math.log10(float(np.mean(spec[b] ** 2)) + 1e-12) for b in self.bands])
+        self.peak = np.maximum(db, self.peak - dt * 0.15)
+        v = np.clip((db - (self.peak - 2.0)) / 2.0, 0, 1) ** 1.6
+        rel = math.exp(-dt / 0.09)
+        self.env = np.where(v > self.env, v, self.env * rel + v * (1 - rel))
+        return self.env
+
+
+def env_step(env, target, dt, attack, release):
+    tau = attack if target > env else release
+    return env + (target - env) * (1.0 - math.exp(-dt / tau)) if tau > 0 else target
+
+
+def gate(v, thr, gain):
+    return min(1.0, max(0.0, (v - thr) / (1.0 - thr)) * gain)
+
+
+def pactl_json(*what):
+    try:
+        out = subprocess.run(["pactl", "-f", "json", "list", *what], capture_output=True, text=True,
+                             timeout=2).stdout
+        return json.loads(out or "[]")
+    except Exception:
+        return []
+
+
+def spotify_stream():
+    sinks = {s.get("index"): s.get("name") for s in pactl_json("sinks")}
+    for si in pactl_json("sink-inputs"):
+        p = si.get("properties", {})
+        names = " ".join(str(p.get(k, "")) for k in
+                         ("application.name", "application.process.binary", "node.name")).lower()
+        if "soranix" in names:
+            return "winamp", sinks.get(si.get("sink")) == DELAY_SINK
+        if "spotify" in names:
+            return si.get("index"), sinks.get(si.get("sink")) == DELAY_SINK
+    return None, False
+
+
+_offset = [0.0, 0.0]
+
+
+def read_offset():
+    now = time.time()
+    if now - _offset[1] > 1.0:
+        _offset[0], _offset[1] = read_int(OFFSET_FILE, 0) / 1000.0, now
+    return _offset[0]
+
+
+class Analyzer(threading.Thread):
+    def __init__(self, state):
+        super().__init__(daemon=True)
+        self.state = state
+        self.out = collections.deque(maxlen=400)
+        self.delay = 0.0
+
+    def refresh_delay(self):
+        idx, routed = spotify_stream()
+        self.delay = (read_int(DELAY_FILE, 80) if routed else 0) / 1000.0
+        return idx
+
+    def start_capture(self):
+        idx = self.refresh_delay()
+        args = ["parec", "--format=s16le", "--channels=1", "--rate=%d" % RATE, "--latency-msec=10",
+                "--process-time-msec=5", "--raw", "--client-name=vice-viz"]
+        if idx == "winamp":
+            args += ["--device=%s.monitor" % DELAY_SINK]
+        else:
+            args += ["--monitor-stream=%d" % idx] if idx is not None else ["--device=@DEFAULT_MONITOR@"]
+        log("rögzítés:", args[-1], "késleltetés:", self.delay)
+        return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+
+    def run(self):
+        win = np.hanning(FFT_N).astype(np.float32)
+        freqs = np.fft.rfftfreq(FFT_N, 1.0 / RATE)
+        kick = Onset((freqs >= 35) & (freqs <= 100))
+        snare_body = Onset((freqs >= 150) & (freqs <= 300))
+        snare_noise = Onset((freqs >= 1800) & (freqs <= 7000))
+        mel_bins = (freqs >= 300) & (freqs <= 3000)
+        melody, mel_on = Level(mel_bins), Onset(mel_bins, hist=6)
+        bass = Level((freqs >= 35) & (freqs <= 160))
+        high = Onset((freqs >= 6000) & (freqs <= 10000), hist=3)
+        allb = (freqs >= 30) & (freqs <= 9000)
+        loud_fast, loud_song = Level(allb, 0.35, 0.8), Level(allb, 0.04, 1.2)
+        spectrum = Spectrum(freqs)
+
+        cap, pending = None, b""
+        ring = np.zeros(FFT_N, dtype=np.float32)
+        ek = es = em = eh = 0.0
+        last_t = last_route = 0.0
+        while True:
+            if not self.state["playing"]:
+                if cap:
+                    cap.kill(); cap.wait(); cap = None
+                ek = es = em = eh = 0.0
+                time.sleep(0.2)
+                continue
+            if cap is None:
+                cap, pending, last_route = self.start_capture(), b"", time.time()
+            if time.time() - last_route > 3:
+                last_route = time.time()
+                self.refresh_delay()
+            ready, _, _ = select.select([cap.stdout], [], [], 0.1)
+            if not ready:
+                continue
+            chunk = os.read(cap.stdout.fileno(), 1 << 16)
+            if not chunk:
+                cap.kill(); cap.wait(); cap = None
+                time.sleep(0.2)
+                continue
+            pending += chunk
+            if len(pending) < HOP * 2:
+                continue
+            usable = len(pending) - (len(pending) % 2)
+            data, pending = pending[:usable], pending[usable:]
+            x = np.frombuffer(data, dtype="<i2").astype(np.float32)[-FFT_N:] / 32768.0
+            ring = np.roll(ring, -len(x))
+            ring[-len(x):] = x
+            spec = np.abs(np.fft.rfft(ring * win))
+
+            t = time.time()
+            dt = min(0.1, t - last_t) if last_t else 0.01
+            last_t = t
+            k = kick(spec, dt)
+            sb, sn = snare_body(spec, dt), snare_noise(spec, dt)
+            m, mo = melody(spec, dt), mel_on(spec, dt)
+            ek = env_step(ek, gate(k * (1.0 - 0.6 * sn), 0.30, 1.5), dt, 0.005, 0.20)
+            es = env_step(es, gate(math.sqrt(sb * sn), 0.24, 1.6), dt, 0.005, 0.14)
+            em = env_step(em, min(1.0, 0.08 + 0.35 * m ** 2 + 0.75 * gate(mo, 0.30, 1.2)), dt, 0.04, 0.28)
+            eh = env_step(eh, gate(high(spec, dt), 0.3, 1.4), dt, 0.003, 0.08)
+            sp = spectrum(spec, dt)
+            feat = {"k": round(ek, 3), "s": round(es, 3), "m": round(em, 3), "h": round(eh, 3),
+                    "b": round(bass(spec, dt), 3), "e": round(loud_fast(spec, dt), 3),
+                    "L": round(loud_song(spec, dt), 3), "pl": 1, "sp": [round(float(v), 2) for v in sp]}
+            self.out.append((t + max(0.0, self.delay - RENDER_LATENCY + read_offset()), feat))
+
+    def take(self, now):
+        got = None
+        while self.out and self.out[0][0] <= now:
+            got = self.out.popleft()[1]
+        return got
+
+
+# ---------------------------------------------------------------- dalszöveg + Spotify-állapot
+
+class LyricsWatch(threading.Thread):
+    def __init__(self, state):
+        super().__init__(daemon=True)
+        self.state = state
+
+    def run(self):
+        player = LY.Player()
+        lyrics, track, retry_at = [], None, 0.0
+        while True:
+            time.sleep(LY.TICK)
+            player.poll()
+            playing = player.status == "Playing"
+            self.state["playing"] = playing
+            if player.track and (player.track != track or (lyrics is None and time.time() > retry_at)):
+                track = player.track
+                artist, title, album, length_s = player.meta
+                got = LY.fetch_lyrics(artist, title, album, length_s) if title else []
+                lyrics, retry_at = (None, time.time() + 30) if got is None else (got, 0.0)
+            cur = nxt = ""
+            if playing and lyrics and not os.path.exists(LY.OFF_FLAG):
+                t = (player.position() - read_int(DELAY_FILE, 80) / 1000.0
+                     + read_int(LY.OFFSET_FILE, 0) / 1000.0)
+                idx = None
+                for i, (ts, _) in enumerate(lyrics):
+                    if ts <= t:
+                        idx = i
+                    else:
+                        break
+                if idx is not None:
+                    cur = lyrics[idx][1]
+                    nxt = next((w for _, w in lyrics[idx + 1:] if w), "")
+            self.state["lyrics"] = (cur, nxt)
+
+
+# ---------------------------------------------------------------- OpenGL ES (ctypes)
+
+GL = C.CDLL("libGLESv2.so.2")
+_sig = {
+    "glCreateShader": (C.c_uint, [C.c_uint]),
+    "glShaderSource": (None, [C.c_uint, C.c_int, C.POINTER(C.c_char_p), C.c_void_p]),
+    "glCompileShader": (None, [C.c_uint]),
+    "glGetShaderiv": (None, [C.c_uint, C.c_uint, C.POINTER(C.c_int)]),
+    "glGetShaderInfoLog": (None, [C.c_uint, C.c_int, C.c_void_p, C.c_char_p]),
+    "glCreateProgram": (C.c_uint, []),
+    "glAttachShader": (None, [C.c_uint, C.c_uint]),
+    "glLinkProgram": (None, [C.c_uint]),
+    "glGetProgramiv": (None, [C.c_uint, C.c_uint, C.POINTER(C.c_int)]),
+    "glGetProgramInfoLog": (None, [C.c_uint, C.c_int, C.c_void_p, C.c_char_p]),
+    "glUseProgram": (None, [C.c_uint]),
+    "glGenBuffers": (None, [C.c_int, C.POINTER(C.c_uint)]),
+    "glBindBuffer": (None, [C.c_uint, C.c_uint]),
+    "glBufferData": (None, [C.c_uint, C.c_ssize_t, C.c_void_p, C.c_uint]),
+    "glGenVertexArrays": (None, [C.c_int, C.POINTER(C.c_uint)]),
+    "glBindVertexArray": (None, [C.c_uint]),
+    "glGetAttribLocation": (C.c_int, [C.c_uint, C.c_char_p]),
+    "glEnableVertexAttribArray": (None, [C.c_uint]),
+    "glVertexAttribPointer": (None, [C.c_uint, C.c_int, C.c_uint, C.c_ubyte, C.c_int, C.c_void_p]),
+    "glGetUniformLocation": (C.c_int, [C.c_uint, C.c_char_p]),
+    "glUniform1i": (None, [C.c_int, C.c_int]),
+    "glUniform1f": (None, [C.c_int, C.c_float]),
+    "glUniform2f": (None, [C.c_int, C.c_float, C.c_float]),
+    "glUniform4f": (None, [C.c_int, C.c_float, C.c_float, C.c_float, C.c_float]),
+    "glUniform1fv": (None, [C.c_int, C.c_int, C.POINTER(C.c_float)]),
+    "glGenTextures": (None, [C.c_int, C.POINTER(C.c_uint)]),
+    "glActiveTexture": (None, [C.c_uint]),
+    "glBindTexture": (None, [C.c_uint, C.c_uint]),
+    "glTexParameteri": (None, [C.c_uint, C.c_uint, C.c_int]),
+    "glTexImage2D": (None, [C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p]),
+    "glPixelStorei": (None, [C.c_uint, C.c_int]),
+    "glGenerateMipmap": (None, [C.c_uint]),
+    "glViewport": (None, [C.c_int, C.c_int, C.c_int, C.c_int]),
+    "glDrawArrays": (None, [C.c_uint, C.c_int, C.c_int]),
+    "glGetIntegerv": (None, [C.c_uint, C.POINTER(C.c_int)]),
+    "glFinish": (None, []),
+    "glGenFramebuffers": (None, [C.c_int, C.POINTER(C.c_uint)]),
+    "glBindFramebuffer": (None, [C.c_uint, C.c_uint]),
+    "glFramebufferTexture2D": (None, [C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int]),
+    "glDeleteTextures": (None, [C.c_int, C.POINTER(C.c_uint)]),
+}
+for _n, (_r, _a) in _sig.items():
+    _f = getattr(GL, _n)
+    _f.restype, _f.argtypes = _r, _a
+GL_VERTEX_SHADER, GL_FRAGMENT_SHADER = 0x8B31, 0x8B30
+GL_COMPILE_STATUS, GL_LINK_STATUS = 0x8B81, 0x8B82
+GL_ARRAY_BUFFER, GL_STATIC_DRAW, GL_FLOAT, GL_TRIANGLES = 0x8892, 0x88E4, 0x1406, 4
+GL_TEXTURE_2D, GL_TEXTURE0, GL_RGBA, GL_UNSIGNED_BYTE = 0x0DE1, 0x84C0, 0x1908, 0x1401
+GL_MIN, GL_MAG, GL_WRAP_S, GL_WRAP_T = 0x2801, 0x2800, 0x2802, 0x2803
+GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR, GL_CLAMP = 0x2601, 0x2703, 0x812F
+GL_UNPACK_ALIGNMENT = 0x0CF5
+
+GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_BINDING, GL_VIEWPORT = 0x8D40, 0x8CE0, 0x8CA6, 0x0BA2
+
+# a kész kép felskálázása a GTK (egész szorzós, 2×) pufferébe – olcsó másolás
+BLIT_FS = b"""#version 300 es
+precision mediump float;
+uniform sampler2D uSrc; uniform vec2 uRes; out vec4 o;
+void main(){ o = vec4(texture(uSrc, gl_FragCoord.xy / uRes).rgb, 1.); }"""
+
+VS = b"""#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }"""
+
+
+def gl_shader(kind, src):
+    sh = GL.glCreateShader(kind)
+    arr = (C.c_char_p * 1)(src)
+    GL.glShaderSource(sh, 1, arr, None)
+    GL.glCompileShader(sh)
+    ok = C.c_int()
+    GL.glGetShaderiv(sh, GL_COMPILE_STATUS, C.byref(ok))
+    if not ok.value:
+        buf = C.create_string_buffer(8192)
+        GL.glGetShaderInfoLog(sh, 8192, None, buf)
+        raise RuntimeError("shader: " + buf.value.decode(errors="replace"))
+    return sh
+
+
+def gl_program(vs, fs):
+    prog = GL.glCreateProgram()
+    GL.glAttachShader(prog, gl_shader(GL_VERTEX_SHADER, vs))
+    GL.glAttachShader(prog, gl_shader(GL_FRAGMENT_SHADER, fs))
+    GL.glLinkProgram(prog)
+    ok = C.c_int()
+    GL.glGetProgramiv(prog, GL_LINK_STATUS, C.byref(ok))
+    if not ok.value:
+        buf = C.create_string_buffer(8192)
+        GL.glGetProgramInfoLog(prog, 8192, None, buf)
+        raise RuntimeError("link: " + buf.value.decode(errors="replace"))
+    return prog
+
+
+def gl_texture(unit, w, h, data, mip):
+    t = C.c_uint()
+    GL.glGenTextures(1, C.byref(t))
+    GL.glActiveTexture(GL_TEXTURE0 + unit)
+    GL.glBindTexture(GL_TEXTURE_2D, t.value)
+    GL.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+    GL.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data)
+    GL.glTexParameteri(GL_TEXTURE_2D, GL_MIN, GL_LINEAR_MIPMAP_LINEAR if mip else GL_LINEAR)
+    GL.glTexParameteri(GL_TEXTURE_2D, GL_MAG, GL_LINEAR)
+    GL.glTexParameteri(GL_TEXTURE_2D, GL_WRAP_S, GL_CLAMP)
+    GL.glTexParameteri(GL_TEXTURE_2D, GL_WRAP_T, GL_CLAMP)
+    if mip:
+        GL.glGenerateMipmap(GL_TEXTURE_2D)
+    return t.value
+
+
+# ---------------------------------------------------------------- villám (cairo)
+
+BOLT_W, BOLT_H = 2048, 1270
+
+
+def _bolt(x0, y0, x1, y1, w, depth, out):
+    if depth == 0:
+        out.append((x0, y0, x1, y1, w))
+        return
+    L = math.hypot(x1 - x0, y1 - y0)
+    mx = (x0 + x1) / 2 + random.uniform(-1, 1) * L * 0.3
+    my = (y0 + y1) / 2 + random.uniform(-0.3, 0.3) * L * 0.12
+    _bolt(x0, y0, mx, my, w, depth - 1, out)
+    _bolt(mx, my, x1, y1, w, depth - 1, out)
+    if depth > 2 and random.random() < 0.3:              # elágazás
+        a = math.atan2(y1 - y0, x1 - x0) + random.uniform(-0.9, 0.9)
+        l = L * random.uniform(0.4, 0.8)
+        _bolt(mx, my, mx + math.cos(a) * l, my + math.sin(a) * l, w * 0.5, depth - 2, out)
+
+
+def make_bolt():
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, BOLT_W, BOLT_H)
+    cr = cairo.Context(surf)
+    segs = []
+    for _ in range(2 if random.random() < 0.35 else 1):
+        x0 = random.uniform(0.28, 0.72) * BOLT_W
+        _bolt(x0, -10, x0 + random.uniform(-0.18, 0.18) * BOLT_W, random.uniform(0.55, 0.95) * BOLT_H, 1, 9, segs)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    for width, alpha in ((22, 0.04), (12, 0.08), (6, 0.22), (3, 0.6), (1.6, 1.0)):   # izzás + mag
+        for a, b, c, d, w in segs:
+            cr.set_source_rgba(1, 1, 1, alpha * (0.45 + 0.55 * w))
+            cr.set_line_width(width * (0.4 + 0.6 * w))
+            cr.move_to(a, b)
+            cr.line_to(c, d)
+            cr.stroke()
+    surf.flush()
+    return bytes(surf.get_data())
+
+
+class BoltPool(threading.Thread):
+    """Előre legyártott villámképek háttérszálon, hogy a rajzolás ne álljon meg miattuk."""
+    def __init__(self, n=4):
+        super().__init__(daemon=True)
+        self.ready, self.n, self.want = collections.deque(), n, threading.Event()
+
+    def run(self):
+        while True:
+            while len(self.ready) < self.n:
+                self.ready.append(make_bolt())
+            self.want.clear()
+            self.want.wait()
+
+    def get(self):
+        b = self.ready.popleft() if self.ready else None
+        self.want.set()
+        return b
+
+
+BOLTS = BoltPool()
+
+
+# ---------------------------------------------------------------- napszak (a nap valódi állása)
+
+LAT, LON = 47.5, 19.0          # Magyarország közepe – a napkelte/napnyugta ehhez igazodik
+
+
+def sun_elevation(t=None):
+    """A nap magassága fokban (egyszerűsített csillagászati képlet, ~0,5° pontos)."""
+    t = time.time() if t is None else t
+    d = t / 86400.0 + 2440587.5 - 2451545.0
+    g = math.radians((357.529 + 0.98560028 * d) % 360)
+    q = (280.459 + 0.98564736 * d) % 360
+    lam = math.radians((q + 1.915 * math.sin(g) + 0.020 * math.sin(2 * g)) % 360)
+    eps = math.radians(23.439 - 0.00000036 * d)
+    ra = math.atan2(math.cos(eps) * math.sin(lam), math.cos(lam))
+    dec = math.asin(math.sin(eps) * math.sin(lam))
+    gmst = (18.697374558 + 24.06570982441908 * d) % 24
+    ha = math.radians((gmst * 15 + LON) % 360) - ra
+    la = math.radians(LAT)
+    return math.degrees(math.asin(math.sin(la) * math.sin(dec) + math.cos(la) * math.cos(dec) * math.cos(ha)))
+
+
+def _ss(a, b, x):
+    t = min(1.0, max(0.0, (x - a) / (b - a)))
+    return t * t * (3 - 2 * t)
+
+
+def day_weights(elev):
+    """(nappal, naplemente/hajnal, kék óra, éjjel) – folyamatos átmenetekkel a nap magassága szerint."""
+    if elev >= 1:
+        w = _ss(1, 10, elev)
+        return (w, 1 - w, 0.0, 0.0)
+    if elev >= -4:
+        w = _ss(-4, 1, elev)
+        return (0.0, w, 1 - w, 0.0)
+    w = _ss(-10, -4, elev)
+    return (0.0, 0.0, w, 1 - w)
+
+
+def current_day_weights():
+    forced = os.environ.get("VICE_VIZ_SUN_ELEV")           # teszteléshez: a nap magassága fokban
+    return day_weights(float(forced) if forced else sun_elevation())
+
+
+# ---------------------------------------------------------------- jelenet (zene → hatások)
+
+def damp(x, t, k, dt):
+    return x + (t - x) * (1 - math.exp(-k * dt))
+
+
+def clamp(x, a=0.0, b=1.0):
+    return min(b, max(a, x))
+
+
+class Scene:
+    def __init__(self):
+        self.A = {"k": 0, "s": 0, "m": 0, "h": 0, "b": 0, "e": 0, "L": 0, "pl": 0, "sp": [0] * NB}
+        self.sp = [0.0] * NB
+        self.T = 0.0
+        self.last_feed = 0.0
+        self.I = self.Il = 0.0
+        self.prevK = self.prevS = 0.0
+        self.lastKick = self.lastSnare = -9.0
+        self.speed = self.flow = 0.0
+        self.glow, self.flash, self.plate, self.hue, self.hue_t = 0.35, 0.0, 1.0, 0.0, 0.0
+        self.flash_seq, self.lastBolt, self.plateOffUntil = [], -9.0, 0.0
+        self.drop, self.dropAt, self.punch = 0.0, -99.0, 0.0
+        self.new_bolt = None
+        self.idle_t = 0.0
+        self.day = current_day_weights()
+
+    def feed(self, d, now):
+        self.A.update(d)
+        self.last_feed = now
+
+    def strike(self, big):
+        t = self.T
+        if t - self.lastBolt < (0.4 if big else 1.1):
+            return
+        self.lastBolt = t
+        self.new_bolt = BOLTS.get()
+        seq = [(0, 1), (0.06, 0.25), (0.11, 0.85), (0.2, 0.15), (0.26, 0.7 if big else 0.45)]
+        self.flash_seq = [(t + a, v) for a, v in seq]
+
+    def step(self, dt, now):
+        A = self.A
+        if now - self.last_feed > 1.5:
+            A["pl"] = 0
+        self.T += dt
+        t = self.T
+        k, s = A["k"], A["s"]
+        kick_ev = k > 0.5 and self.prevK < 0.38 and t - self.lastKick > 0.14
+        snare_ev = s > 0.45 and self.prevS < 0.3 and t - self.lastSnare > 0.12
+        self.prevK, self.prevS = k, s
+        if kick_ev:
+            self.lastKick = t
+        if snare_ev:
+            self.lastSnare = t
+        pl = A["pl"]
+        self.I = damp(self.I, clamp(A["e"] * 0.45 + A["L"] * 0.55) if pl else 0, 1.3, dt)
+        self.Il = damp(self.Il, self.I, 0.13, dt)
+        if kick_ev and self.Il < 0.45 and self.I > 0.6 and t - self.dropAt > 10:        # DROP
+            self.dropAt, self.drop, self.punch = t, 1.0, 1.0
+            self.strike(True)
+            self.hue_t = 1 - self.hue_t
+        if snare_ev and self.I > 0.35 and random.random() < 0.3 + 0.4 * self.I:
+            self.strike(False)
+        if pl and random.random() < dt * 0.04:
+            self.strike(False)
+        if snare_ev:
+            self.plate = 2.2
+        if pl and random.random() < dt * (0.25 + 0.6 * A["h"]):
+            self.plateOffUntil = t + random.uniform(0.04, 0.14)
+
+        self.speed = damp(self.speed, (0.3 + 0.7 * self.I + 0.4 * self.punch) if pl else 0, 1.2 if pl else 0.7, dt)
+        self.flow += dt * self.speed * 1.35
+        self.punch = damp(self.punch, 0, 1.5, dt)
+        self.drop = damp(self.drop, 0, 5, dt)
+        fl, keep = 0.0, []
+        for at, v in self.flash_seq:
+            age = t - at
+            if age < 0:
+                keep.append((at, v))
+                continue
+            fl = max(fl, v * math.exp(-age * 9))
+            if age < 0.6:
+                keep.append((at, v))
+        self.flash_seq = keep
+        self.flash = max(fl, self.flash * math.exp(-dt * 10))
+        flick = 0.3 if random.random() < 0.04 * A["h"] else 1.0
+        self.glow = damp(self.glow, (0.35 + 1.9 * k + 0.25 * A["m"] if pl else 0.35) * flick, 18, dt)
+        self.plate = damp(self.plate, 1 + 0.6 * k if pl else 1, 4, dt)
+        self.hue = damp(self.hue, self.hue_t, 2, dt)
+        spv = A.get("sp") or [0] * NB
+        rel = 1 - math.exp(-dt * 14)
+        for i in range(NB):
+            v = spv[i] if i < len(spv) else 0
+            self.sp[i] = v if v > self.sp[i] else self.sp[i] + (v - self.sp[i]) * rel
+        self.idle_t = 0.0 if pl else self.idle_t + dt
+
+    def settled(self):
+        return not self.A["pl"] and self.idle_t > 4 and self.speed < 0.01 and self.flash < 0.01
+
+    def uniforms(self):
+        A = self.A
+        sh = 0.002 * self.punch + 0.0006 * A["k"] * self.I
+        return {
+            "uT": self.T, "uFlow": self.flow, "uBlur": 0.004 + 0.045 * self.speed ** 2 + 0.05 * self.punch,
+            "uKick": A["k"], "uGlow": self.glow, "uFlash": self.flash,
+            "uPlate": 0.0 if self.T < self.plateOffUntil else self.plate,
+            "uJit": float(int(self.T * 30) % 97),
+            "uBounce": -A["k"] * 0.0025 * self.speed + math.sin(self.T * 38) * 0.0004 * self.speed,
+            "uZoom": 1.03 + 0.008 * A["k"] * self.speed + 0.02 * self.punch,
+            "uHue": self.hue * 0.8, "uDrop": self.drop, "uDayW": self.day,
+            "uShake": ((random.random() - 0.5) * sh, (random.random() - 0.5) * sh),
+        }
+
+
+# ---------------------------------------------------------------- ablak + rajzolás
+
+CSS = b"""
+window, .bg { background: #0a0618; }
+#cur { font-family: "Roboto Condensed"; font-style: italic; font-weight: 700; font-size: 34px; color: #fff0fa;
+       text-shadow: 0 0 2px #ffffff, 0 0 10px #ff2d95, 0 0 24px #ff2d95, 0 0 42px #b026ff; }
+#nxt { font-family: "Roboto Condensed"; font-style: italic; font-size: 19px; color: rgba(205,184,255,0.75);
+       text-shadow: 0 0 8px #1a0b2e, 0 0 14px #1a0b2e; }
+"""
+
+
+def find_monitor(name):
+    mons = Gdk.Display.get_default().get_monitors()
+    for i in range(mons.get_n_items()):
+        m = mons.get_item(i)
+        if m.get_connector() == name:
+            return m
+    return None
+
+
+FEAT_KEYS = ("k", "s", "m", "h", "b", "e", "L")
+SH_PLAY, SH_SEQ, SH_FEAT = 0, 1, 2                 # közös tömb: lejátszik?, sorszám, jellemzők, spektrum
+SH_SP = SH_FEAT + len(FEAT_KEYS)
+SH_LEN = SH_SP + NB
+
+
+def audio_process(shared, lyr_q, parent):
+    """Külön folyamat: hangelemzés + dalszöveg, hogy ne lassítsa a rajzolást (Python GIL)."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    state = {"playing": False, "lyrics": ("", "")}
+    an = Analyzer(state)
+    an.start()
+    LyricsWatch(state).start()
+    sent_ly = None
+    while os.getppid() == parent:
+        time.sleep(0.004)
+        shared[SH_PLAY] = 1.0 if state["playing"] else 0.0
+        feat = an.take(time.time())
+        if feat is not None:
+            for i, k in enumerate(FEAT_KEYS):
+                shared[SH_FEAT + i] = feat[k]
+            for i, v in enumerate(feat["sp"]):
+                shared[SH_SP + i] = v
+            shared[SH_SEQ] += 1
+        if state["lyrics"] != sent_ly:
+            sent_ly = state["lyrics"]
+            lyr_q.put(sent_ly)
+
+
+class Viz:
+    def __init__(self, app, shared, lyr_q):
+        self.shared, self.lyr_q, self.scene = shared, lyr_q, Scene()
+        self.seq = 0
+        self.prog = None
+        self.loc = {}
+        self.tick_id = None
+        self.last_ft = None
+        self.stats = [0, 0, 0.0, time.time()]      # képkockák, lassúak, max, kezdet
+
+        win = Gtk.ApplicationWindow(application=app, title="Vice City Visualizer")
+        if WINDOWED:
+            win.set_default_size(1280, 800)
+        else:
+            LayerShell.init_for_window(win)
+            LayerShell.set_layer(win, LayerShell.Layer.BACKGROUND)
+            LayerShell.set_namespace(win, "vice-viz")
+            for e in (LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT, LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM):
+                LayerShell.set_anchor(win, e, True)
+            LayerShell.set_exclusive_zone(win, -1)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+            mon = find_monitor(OUTPUT)
+            if mon is not None:
+                LayerShell.set_monitor(win, mon)
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS, len(CSS))
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.area = Gtk.GLArea()
+        self.area.set_allowed_apis(Gdk.GLAPI.GLES)
+        self.area.set_required_version(3, 0)
+        self.area.set_auto_render(True)
+        self.area.connect("realize", self.on_realize)
+        self.area.connect("render", self.on_render)
+        overlay = Gtk.Overlay()
+        overlay.set_child(self.area)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_valign(Gtk.Align.END)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_margin_bottom(24)
+        box.set_can_target(False)
+        self.cur, self.nxt = Gtk.Label(name="cur"), Gtk.Label(name="nxt")
+        for l in (self.cur, self.nxt):
+            l.set_wrap(True)
+            l.set_justify(Gtk.Justification.CENTER)
+            box.append(l)
+        overlay.add_overlay(box)
+        win.set_child(overlay)
+        win.present()
+        self.shown_lyrics = None
+        GLib.timeout_add(100, self.poll)
+
+    # --- GL
+    def on_realize(self, area):
+        area.make_current()
+        if area.get_error():
+            log("GL hiba:", area.get_error())
+            return
+        with open(os.path.join(SHARE, "vice.frag"), "rb") as f:
+            fs = f.read()
+        prog = gl_program(VS, fs)
+        self.blit = gl_program(VS, BLIT_FS)
+        GL.glUseProgram(self.blit)
+        GL.glUniform1i(GL.glGetUniformLocation(self.blit, b"uSrc"), 2)
+        self.blit_res = GL.glGetUniformLocation(self.blit, b"uRes")
+        self.fbo, self.fbo_tex, self.fbo_size = None, None, (0, 0)
+        GL.glUseProgram(prog)
+        vao, vbo = C.c_uint(), C.c_uint()
+        GL.glGenVertexArrays(1, C.byref(vao))
+        GL.glBindVertexArray(vao.value)
+        GL.glGenBuffers(1, C.byref(vbo))
+        GL.glBindBuffer(GL_ARRAY_BUFFER, vbo.value)
+        tri = (C.c_float * 6)(-1, -1, 3, -1, -1, 3)
+        GL.glBufferData(GL_ARRAY_BUFFER, C.sizeof(tri), tri, GL_STATIC_DRAW)
+        pl = GL.glGetAttribLocation(prog, b"p")
+        GL.glEnableVertexAttribArray(pl)
+        GL.glVertexAttribPointer(pl, 2, GL_FLOAT, 0, 0, None)
+        self.vao = vao.value
+        for n in ("uImg", "uBolt", "uRes", "uImgAsp", "uT", "uFlow", "uBlur", "uKick", "uGlow", "uFlash", "uPlate",
+                  "uJit", "uBounce", "uZoom", "uHue", "uDrop", "uShake", "uSp", "uDayW"):
+            self.loc[n] = GL.glGetUniformLocation(prog, n.encode())
+        pb = GdkPixbuf.Pixbuf.new_from_file(os.path.join(SHARE, "vice_city_rear.jpg"))
+        if not pb.get_has_alpha():
+            pb = pb.add_alpha(False, 0, 0, 0)
+        w, h, rs = pb.get_width(), pb.get_height(), pb.get_rowstride()
+        px = pb.get_pixels()
+        if rs != w * 4:
+            px = b"".join(px[y * rs:y * rs + w * 4] for y in range(h))
+        self.tex_img = gl_texture(0, w, h, px, True)
+        self.tex_bolt = gl_texture(1, BOLT_W, BOLT_H, bytes(BOLT_W * BOLT_H * 4), False)
+        GL.glUniform1i(self.loc["uImg"], 0)
+        GL.glUniform1i(self.loc["uBolt"], 1)
+        GL.glUniform1f(self.loc["uImgAsp"], IMG_W / IMG_H)
+        self.prog = prog
+        self.start_ticking()
+
+    def on_render(self, area, ctx):
+        if not self.prog:
+            return False
+        t0 = time.perf_counter()
+        vp = (C.c_int * 4)()
+        GL.glGetIntegerv(GL_VIEWPORT, vp)           # a GTK puffere (tört skálánál 2×-es, túl nagy)
+        gtk_fbo = C.c_int()
+        GL.glGetIntegerv(GL_FRAMEBUFFER_BINDING, C.byref(gtk_fbo))
+        try:
+            fs = area.get_native().get_surface().get_scale()
+        except Exception:
+            fs = area.get_scale_factor()
+        w, h = round(area.get_width() * fs), round(area.get_height() * fs)   # valódi kijelzőpixelek
+        if self.fbo_size != (w, h):
+            self.make_fbo(w, h)
+            log("rajzolás %dx%d, GTK puffer %dx%d" % (w, h, vp[2], vp[3]))
+        GL.glBindFramebuffer(GL_FRAMEBUFFER, self.fbo)
+        GL.glViewport(0, 0, w, h)
+        GL.glUseProgram(self.prog)
+        GL.glBindVertexArray(self.vao)
+        GL.glActiveTexture(GL_TEXTURE0)
+        GL.glBindTexture(GL_TEXTURE_2D, self.tex_img)
+        GL.glActiveTexture(GL_TEXTURE0 + 1)
+        GL.glBindTexture(GL_TEXTURE_2D, self.tex_bolt)
+        if self.scene.new_bolt is not None and len(self.scene.new_bolt) == BOLT_W * BOLT_H * 4:
+            GL.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+            GL.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, BOLT_W, BOLT_H, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                            self.scene.new_bolt)
+            self.scene.new_bolt = None
+        L = self.loc
+        GL.glUniform2f(L["uRes"], float(w), float(h))
+        for n, v in self.scene.uniforms().items():
+            if n == "uShake":
+                GL.glUniform2f(L[n], v[0], v[1])
+            elif n == "uDayW":
+                GL.glUniform4f(L[n], *v)
+            else:
+                GL.glUniform1f(L[n], v)
+        GL.glUniform1fv(L["uSp"], NB, (C.c_float * NB)(*self.scene.sp))
+        GL.glDrawArrays(GL_TRIANGLES, 0, 3)
+        # felskálázás a GTK pufferébe
+        GL.glBindFramebuffer(GL_FRAMEBUFFER, gtk_fbo.value)
+        GL.glViewport(vp[0], vp[1], vp[2], vp[3])
+        GL.glUseProgram(self.blit)
+        GL.glActiveTexture(GL_TEXTURE0 + 2)
+        GL.glBindTexture(GL_TEXTURE_2D, self.fbo_tex)
+        GL.glUniform2f(self.blit_res, float(vp[2]), float(vp[3]))
+        GL.glDrawArrays(GL_TRIANGLES, 0, 3)
+        # megvárjuk, hogy a GPU végezzen: így a kompozitor kész képet kap, és nem csúszik le a vsyncről
+        # (enélkül 30–50 fps akadozva, vele egyenletes 60)
+        t1 = time.perf_counter()
+        GL.glFinish()
+        t2 = time.perf_counter()
+        if DEBUG:
+            self.rt = getattr(self, "rt", []) + [((t1 - t0) * 1000, (t2 - t1) * 1000)]
+            if len(self.rt) >= 60:
+                cpu = sorted(x[0] for x in self.rt); gpu = sorted(x[1] for x in self.rt)
+                log("render cpu med %.1f max %.1f ms | gpu med %.1f max %.1f ms" % (cpu[30], cpu[-1], gpu[30], gpu[-1]))
+                self.rt = []
+        return True
+
+    def make_fbo(self, w, h):
+        if self.fbo_tex:
+            t = C.c_uint(self.fbo_tex)
+            GL.glDeleteTextures(1, C.byref(t))
+        self.fbo_tex = gl_texture(2, w, h, None, False)
+        if self.fbo is None:
+            f = C.c_uint()
+            GL.glGenFramebuffers(1, C.byref(f))
+            self.fbo = f.value
+        GL.glBindFramebuffer(GL_FRAMEBUFFER, self.fbo)
+        GL.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.fbo_tex, 0)
+        self.fbo_size = (w, h)
+
+    # --- időzítés: a kijelző képfrissítéséhez kötve
+    def start_ticking(self):
+        if self.tick_id is None and self.prog:
+            self.last_ft = None
+            self.tick_id = self.area.add_tick_callback(self.on_tick)
+
+    def on_tick(self, widget, clock):
+        ft = clock.get_frame_time() / 1e6
+        dt = 1 / 60 if self.last_ft is None else min(0.05, ft - self.last_ft)
+        self.last_ft = ft
+        now = time.time()
+        sh = self.shared
+        if sh[SH_PLAY] and sh[SH_SEQ] != self.seq:
+            self.seq = sh[SH_SEQ]
+            feat = {k: sh[SH_FEAT + i] for i, k in enumerate(FEAT_KEYS)}
+            feat["sp"] = sh[SH_SP:SH_SP + NB]
+            feat["pl"] = 1
+            self.scene.feed(feat, now)
+        self.scene.step(dt, now)
+        self.area.queue_render()
+        if DEBUG:
+            st = self.stats
+            st[0] += 1
+            st[1] += dt > 0.025
+            st[2] = max(st[2], dt * 1000)
+            if now - st[3] > 2:
+                log("képkocka %d/2mp  lassú %d  max %.0f ms  v %.2f I %.2f flash %.2f" %
+                    (st[0], st[1], st[2], self.scene.speed, self.scene.I, self.scene.flash))
+                self.stats = [0, 0, 0.0, now]
+        if self.scene.settled():                   # csend: megáll a kép, nincs több rajzolás
+            self.tick_id = None
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def poll(self):
+        if self.shared[SH_PLAY] and self.tick_id is None:
+            self.start_ticking()
+        now = time.time()
+        if now - getattr(self, "day_checked", 0) > 30:     # napszak frissítése félpercenként
+            self.day_checked = now
+            new = current_day_weights()
+            if max(abs(a - b) for a, b in zip(new, self.scene.day)) > 0.002:
+                self.scene.day = new
+                if self.tick_id is None:                    # álló képnél is frissüljön a napszak
+                    self.area.queue_render()
+            log("napszak: nap %.1f°  súlyok %s" % (sun_elevation(), " ".join("%.2f" % w for w in new)))
+        ly = self.shown_lyrics
+        try:
+            while True:
+                ly = self.lyr_q.get_nowait()
+        except Exception:
+            pass
+        if ly is not None and ly != self.shown_lyrics:
+            self.shown_lyrics = ly
+            self.cur.set_text(ly[0])
+            self.nxt.set_text(ly[1])
+            self.nxt.set_visible(bool(ly[1]))
+        return True
+
+
+def single_instance():
+    try:
+        with open(PID_FILE) as f:
+            old = int(f.read().strip())
+        if old != os.getpid():
+            with open("/proc/%d/cmdline" % old, "rb") as f:
+                if b"vice-viz" in f.read():
+                    os.kill(old, signal.SIGTERM)
+                    time.sleep(0.3)
+    except (OSError, ValueError):
+        pass
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+
+def main():
+    single_instance()
+    ctx = mp.get_context("fork")                  # még a GTK indulása előtt
+    shared = ctx.Array("d", SH_LEN, lock=False)
+    lyr_q = ctx.Queue()
+    ctx.Process(target=audio_process, args=(shared, lyr_q, os.getpid()), daemon=True).start()
+    BOLTS.start()
+    app = Gtk.Application(application_id="hu.oceanbeach.vice", flags=Gio.ApplicationFlags.NON_UNIQUE)
+    holder = []
+    app.connect("activate", lambda a: holder.append(Viz(a, shared, lyr_q)))
+    signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
+    signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))
+    GLib.timeout_add(500, lambda: True)        # hogy a Python jelkezelő időben lefusson
+    try:
+        app.run([sys.argv[0]])
+    finally:
+        try:
+            with open(PID_FILE) as f:
+                if int(f.read().strip()) == os.getpid():
+                    os.unlink(PID_FILE)
+        except (OSError, ValueError):
+            pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=CPU-korlát (turbó ki + teljesítménykorlát, mint a ThrottleStop)
+Before=thermal-guard.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/cpu-throttle on
+ExecStop=/usr/local/bin/cpu-throttle off
+
+[Install]
+WantedBy=multi-user.target

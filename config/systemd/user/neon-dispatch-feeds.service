@@ -1,0 +1,16 @@
+[Unit]
+Description=Neon Dispatch – hírforrás-letöltő és API (:8081, a Miniflux helyett)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.local/share/neon-dispatch/feedstore.py
+Environment=ND_FEEDS_PORT=8081
+Environment=ND_POLL_MIN=30
+# 0 = csak a felület frissítés-gombjára tölt le (Roland, 2026-12-13); 1 = POLL_MIN percenként automatikusan
+Environment=ND_AUTO_REFRESH=0
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

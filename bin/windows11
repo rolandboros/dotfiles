@@ -1,0 +1,24 @@
+#!/bin/sh
+# Elindítja a Windows 11 VM-et és megnyitja a kijelzőjét.
+URI=qemu:///system
+VM="Windows 11 Licenced"
+
+fail() {
+    notify-send -u critical "Windows 11" "$1"
+    echo "$1" >&2
+    exit 1
+}
+
+state=$(LC_ALL=C virsh -c "$URI" domstate "$VM" 2>&1) || fail "$state"
+case $state in
+    running)     out= ;;
+    paused)      out=$(virsh -c "$URI" resume "$VM" 2>&1) || fail "$out" ;;
+    pmsuspended) out=$(virsh -c "$URI" dompmwakeup "$VM" 2>&1) || fail "$out" ;;
+    *)           out=$(virsh -c "$URI" start "$VM" 2>&1) || fail "$out" ;;
+esac
+
+# virt-viewer (ha telepítve van): csak a Windows képe, teljes képernyőn.
+if command -v virt-viewer >/dev/null; then
+    exec virt-viewer -c "$URI" --wait --full-screen "$VM"
+fi
+exec virt-manager -c "$URI" --show-domain-console "$VM"

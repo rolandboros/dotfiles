@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# WoW (Battle.net Steam-parancsikon) indító – ThinkPad T14 Gen 5 / Core Ultra 5 135H
+# Steam indítási opció:  /home/Roland/.local/bin/wow-launch %command%
+#
+# A 16-17. CPU a Meteor Lake LP-E magjai (SoC csempe, 2.5 GHz, L3 cache nélkül): a játék szálai
+# ne kerüljenek oda. A Wine is csak 16 logikai CPU-t lát, így a WoW szálkészlete is ehhez igazodik.
+export PROTON_CPU_TOPOLOGY="16:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+# MangoHud rejtve indul (Jobb Shift + F12: ki/be, Bal Shift + F2: FPS-naplózás)
+export MANGOHUD=1
+
+# Kurzor-eltolódás ellen: a Hyprland az XWayland-nek a monitorokat a listája sorrendjében, egymás mellé
+# teszi. Bootolás után a laptop kijelző az első (X=0), a HDMI X=1280-ra kerül, és a Wine ezt máshogy
+# számolja, mint a Hyprland (a kattintás nem oda megy, ahol a kurzor látszik). Ha a HDMI nincs X=0-n,
+# a laptop kijelzőt ki-be kapcsoljuk: így a lista végére kerül, a HDMI pedig X=0-ra (HDMI +0+0,
+# laptop +2560+0), ahol a HDMI-n a Hyprland és az XWayland koordinátái pontosan egyeznek.
+edp='{output="eDP-1", mode="1920x1200@60", position="0x1440", scale="1.5"'
+if xrandr --listmonitors 2>/dev/null | grep -q ' eDP-1$' &&
+    ! xrandr --listmonitors 2>/dev/null | grep -q '/[0-9]*+0+0  HDMI-A-1$'; then
+    hyprctl eval "hl.monitor($edp, disabled = true })" >/dev/null
+    sleep 1.5
+    hyprctl eval "hl.monitor($edp, disabled = false })" >/dev/null
+    sleep 1.5
+fi
+
+# A HDMI legyen az elsődleges XWayland-kijelző, hogy a WoW (gxMonitor 0) oda tegye a 2560x1440-es
+# teljes képernyőt. Hyprland induláskor ez nem mindig sikerül, mert az XWayland csak az első X-appal indul.
+xrandr --output HDMI-A-1 --primary 2>/dev/null || true
+
+cmd=(taskset -c 0-15 "$@")
+command -v gamemoderun >/dev/null && cmd=(gamemoderun "${cmd[@]}")
+# TLP-profil: a WoW (Wow.exe) indulásakor performance, a WoW bezárásakor (és a Battle.net
+# bezárásakor) vissza power-saver; maga a Battle.net nem vált. Jelszó nélkül a /etc/sudoers.d/tlp-profile szabály miatt;
+# a thermal-guard 84 °C-os korlátja ettől függetlenül él.
+set_profile() {
+    sudo -n /usr/bin/tlp "$1" >/dev/null 2>&1 &&
+        notify-send -a "Energia" -u low -t 2000 -h string:x-canonical-private-synchronous:power_profile \
+            "TLP-profil" "Aktív mód: $1" 2>/dev/null
+}
+wow_running() { pgrep -if 'wow(classic)?(t|b)?\.exe' >/dev/null; }
+# A WoW kilépéskor néha beragad: a Client.log utolsó sora "Client Destroy", de a WoW.exe tovább fut
+# (100%+ CPU), és a Wine virtuális asztal sem záródik be. Ha 15 mp után is fut, leállítjuk.
+# A naplónak a mostani WoW-indítás után kell íródnia, különben az előző futás utolsó sora lenne.
+client_log="/home/Roland/Main/Jatekok/WoW/World of Warcraft/_retail_/Logs/Client.log"
+exit_hung() {
+    local pid age
+    pid=$(pgrep -if 'wow(classic)?(t|b)?\.exe' | head -n 1) && [[ -f $client_log ]] || return 1
+    age=$(ps -o etimes= -p "$pid") || return 1
+    (( $(stat -c %Y "$client_log") > EPOCHSECONDS - age )) && tail -n 1 "$client_log" | grep -q 'Client Destroy'
+}
+watch_wow() {
+    local was=0 hung=0
+    while sleep 3; do
+        if wow_running; then
+            (( was )) || { was=1; set_profile performance; /home/Roland/.local/bin/wow-mode on; }
+            if exit_hung; then
+                (( ++hung >= 5 )) && { pkill -9 -if 'wow(classic)?(t|b)?\.exe'; hung=0; }
+            else
+                hung=0
+            fi
+        elif (( was )); then
+            was=0; set_profile power-saver; /home/Roland/.local/bin/wow-mode off
+        fi
+    done
+}
+# Ha a Battle.net ablaka megjelent, a Steam ablakát bezárjuk (a Steam a tálcán tovább fut).
+# Legfeljebb 2 percig vár, és csak egyszer zár.
+close_steam_window() {
+    local i addrs a
+    for (( i = 0; i < 60; i++ )); do
+        sleep 2
+        hyprctl clients -j 2>/dev/null | jq -e '.[] | select((.class | startswith("steam_app_")) and .title == "Battle.net")' >/dev/null || continue
+        sleep 1
+        addrs=$(hyprctl clients -j | jq -r '.[] | select(.class == "steam") | .address')
+        for a in $addrs; do
+            hyprctl dispatch "hl.dsp.window.close({ window = \"address:$a\" })" >/dev/null
+        done
+        return
+    done
+}
+close_steam_window &
+watch_wow &
+watcher=$!
+# WoW-mód (háttér-látványosságok szünetelnek): a watcher kapcsolja a WoW indulásakor/bezárásakor;
+# ha az indító bármiért kilép, itt is visszaállítjuk
+trap 'kill $watcher 2>/dev/null; /home/Roland/.local/bin/wow-mode off; [[ $(</sys/firmware/acpi/platform_profile) == performance ]] && set_profile power-saver' EXIT
+"${cmd[@]}"

@@ -1,0 +1,7 @@
+[Unit]
+Description=Neon Dispatch – napi forrás-állapot ellenőrzés
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/share/neon-dispatch/healthcheck.py

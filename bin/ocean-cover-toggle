@@ -1,0 +1,15 @@
+#!/bin/sh
+# Dalváltáskor felugró albumborító-értesítés ki/be kapcsolása (Super+Alt+K).
+#   ocean-cover-toggle          – váltás
+#   ocean-cover-toggle on|off   – be / ki
+F="$HOME/.config/ocean-beach/cover_off"
+mkdir -p "$(dirname "$F")"
+case "$1" in
+    on)  rm -f "$F" ;;
+    off) : > "$F" ;;
+    *)   if [ -e "$F" ]; then rm -f "$F"; else : > "$F"; fi ;;
+esac
+if [ -e "$F" ]; then msg="Kikapcsolva – nincs borító dalváltáskor"; else msg="Bekapcsolva – dalváltáskor megjelenik a borító"; fi
+pgrep -f ocean-lyrics.py >/dev/null || setsid -f "$HOME/.local/bin/ocean-lyrics.py" >/dev/null 2>&1
+echo "$msg"
+command -v notify-send >/dev/null && notify-send -a "Ocean Beach" -t 1500 "Ocean Beach borító" "$msg"

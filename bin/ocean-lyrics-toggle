@@ -1,0 +1,16 @@
+#!/bin/sh
+# A háttérre írt Spotify-dalszöveg ki/be kapcsolása (Super+Alt+L).
+#   ocean-lyrics-toggle          – váltás
+#   ocean-lyrics-toggle on|off   – be / ki
+F="$HOME/.config/ocean-beach/lyrics_off"
+mkdir -p "$(dirname "$F")"
+case "$1" in
+    on)  rm -f "$F" ;;
+    off) : > "$F" ;;
+    *)   if [ -e "$F" ]; then rm -f "$F"; else : > "$F"; fi ;;
+esac
+if [ -e "$F" ]; then msg="Kikapcsolva – nincs dalszöveg a háttéren"; else msg="Bekapcsolva – a dal szövege a háttér alján fut"; fi
+# ha a szkript nem fut (pl. kézzel leállították), elindítjuk
+pgrep -f ocean-lyrics.py >/dev/null || setsid -f "$HOME/.local/bin/ocean-lyrics.py" >/dev/null 2>&1
+echo "$msg"
+command -v notify-send >/dev/null && notify-send -a "Ocean Beach" -t 1500 "Ocean Beach dalszöveg" "$msg"

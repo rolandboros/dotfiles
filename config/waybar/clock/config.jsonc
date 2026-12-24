@@ -1,0 +1,13 @@
+cat << 'EOF' > ~/.config/waybar/clock/config.jsonc
+{
+    "layer": "bottom",
+    "position": "top",
+    "margin-top": 40,
+    "margin-right": 40,
+    "modules-right": ["clock"],
+    "clock": {
+        "format": "{:%H:%M}",
+        "tooltip": false
+    }
+}
+EOF

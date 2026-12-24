@@ -1,0 +1,16 @@
+cat << 'EOF' > ~/.config/waybar/clock/style.css
+* {
+    border: none;
+    background: transparent;
+    font-family: sans-serif;
+}
+
+#clock {
+    font-size: 48px;
+    font-weight: bold;
+    color: #CDD6F4;
+    background-color: rgba(17, 17, 27, 0.6);
+    padding: 8px 16px;
+    border-radius: 12px;
+}
+EOF

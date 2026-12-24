@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# URL megnyitása Google Chrome-ban, teljes képernyőn (rofi "web" mode hívja).
+# - Ha a Chrome még nem fut, a --start-fullscreen F11-módban indítja.
+# - Ha már fut, az új ablakot a Hyprland "all-windows-fullscreen" szabálya teszi
+#   teljes képernyőre, és a Chrome Waylanden ezt követve a saját teljes képernyős
+#   módjába vált (nincs fülsor/címsor). Kilépés: F11 vagy Esc nyomva tartása.
+url="$1"
+[ -z "$url" ] && exit 1
+case "$url" in
+  *://*|about:*|chrome:*) ;;
+  *) url="https://$url" ;;
+esac
+exec setsid -f google-chrome-stable --new-window --start-fullscreen "$url" >/dev/null 2>&1

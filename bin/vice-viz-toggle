@@ -1,0 +1,15 @@
+#!/bin/sh
+# Laptop-háttér váltása (Super+Alt+V): Vice City zenei vizualizáció <-> Ocean Beach videó
+#   vice-viz-toggle             – váltás
+#   vice-viz-toggle vice|video  – adott mód
+F="$HOME/.config/ocean-beach/wall_mode"
+mkdir -p "$(dirname "$F")"
+case "$1" in
+    vice|video) new="$1" ;;
+    *) if [ "$(cat "$F" 2>/dev/null)" = vice ]; then new=video; else new=vice; fi ;;
+esac
+echo "$new" > "$F"
+setsid -f "$HOME/.local/bin/video-wallpaper.sh" >/dev/null 2>&1
+if [ "$new" = vice ]; then msg="Vice City – a zene hajtja"; else msg="Ocean Beach videó a villogó neonokkal"; fi
+echo "$msg"
+command -v notify-send >/dev/null && notify-send -a "Ocean Beach" -t 1500 "Laptop háttér" "$msg"

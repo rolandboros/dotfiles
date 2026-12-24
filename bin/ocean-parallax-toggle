@@ -1,0 +1,13 @@
+#!/bin/sh
+# Ocean Beach – a külső monitor parallaxisa + pislákoló "hotel" neon ki/be (Super+Alt+P)
+P="${XDG_RUNTIME_DIR:-/tmp}/ocean-parallax.pid"
+STATE="$HOME/.config/ocean-beach/parallax"
+if [ -f "$P" ] && kill -USR1 "$(cat "$P")" 2>/dev/null; then
+    sleep 0.2
+    s=$(cat "$STATE" 2>/dev/null)
+else
+    # nem fut: bekapcsoljuk és elindítjuk
+    mkdir -p "$(dirname "$STATE")"; echo on > "$STATE"; s=on
+    setsid "$HOME/.local/bin/ocean-parallax" >/dev/null 2>&1 < /dev/null &
+fi
+command -v notify-send >/dev/null && notify-send -a "Ocean Beach" -t 1500 "Parallaxis + rossz neon" "$([ "$s" = off ] && echo ki || echo be)"

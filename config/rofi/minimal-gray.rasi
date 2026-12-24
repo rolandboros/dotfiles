@@ -1,0 +1,117 @@
+/*
+ * Minimal Gray — szürke-fekete indító, az fnott értesítések formájára szabva
+ * (2px keret, 12px lekerekítés, 16/20px belső margó, Orbitron cím + Roboto szöveg).
+ *
+ * Rejtett utalás az Ocean Beach 1985 háttérre: a keresőmező kurzora neon rózsaszín.
+ * Minden más szürke.
+ */
+
+* {
+    bg:          #121212f0;
+    bg-solid:    #121212;
+    bg-alt:      #1c1c1c;
+    bg-sel:      #2a2a2a;
+    border:      #3a3a3a;
+    fg:          #e6e6e6;
+    fg-dim:      #8a8a8a;
+    fg-faint:    #555555;
+
+    /* a háttérkép neonja – csak a kurzorban */
+    sunset-pink: #ff2d95;
+
+    font:             "Roboto 11";
+    background-color: transparent;
+    text-color:       @fg;
+}
+
+window {
+    location:         center;
+    width:            480px;
+    border:           2px;
+    border-color:     @border;
+    border-radius:    12px;
+    background-color: @bg;
+    padding:          16px 20px;
+}
+
+mainbox {
+    spacing:  12px;
+    children: [ "inputbar", "listview" ];
+}
+
+inputbar {
+    spacing:  0;
+    children: [ "prompt", "entry" ];
+}
+
+prompt {
+    font:           "Orbitron 8";
+    text-color:     @fg-dim;
+    padding:        6px 12px 6px 0;
+    vertical-align: 0.5;
+}
+
+entry {
+    font:              "Roboto Condensed Medium 12";
+    padding:           6px 0;
+    placeholder:       "Keresés…";
+    placeholder-color: @fg-faint;
+    cursor-color:      @sunset-pink;
+    cursor-width:      2px;
+    vertical-align:    0.5;
+}
+
+listview {
+    lines:        8;
+    columns:      1;
+    spacing:      4px;
+    fixed-height: false;
+    scrollbar:    false;
+    cycle:        true;
+}
+
+element {
+    padding:       7px 10px;
+    spacing:       12px;
+    border-radius: 8px;
+    cursor:        pointer;
+}
+
+element normal.normal,
+element alternate.normal {
+    background-color: transparent;
+    text-color:       @fg-dim;
+}
+
+element selected.normal {
+    background-color: @bg-sel;
+    text-color:       @fg;
+}
+
+element normal.active,
+element alternate.active {
+    text-color: @fg;
+}
+
+element-icon {
+    size:           24px;
+    vertical-align: 0.5;
+    cursor:         inherit;
+}
+
+element-text {
+    text-color:     inherit;
+    vertical-align: 0.5;
+    highlight:      bold;
+    cursor:         inherit;
+}
+
+message {
+    padding:          8px 10px;
+    border-radius:    8px;
+    background-color: @bg-alt;
+}
+
+textbox {
+    text-color: @fg-dim;
+}

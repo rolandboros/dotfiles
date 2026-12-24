@@ -1,0 +1,11 @@
+[Unit]
+Description=Neon Dispatch – helyi AI-összefoglaló szolgáltatás (127.0.0.1:8090)
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.local/share/neon-dispatch/summarizer.py
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

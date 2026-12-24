@@ -1,0 +1,12 @@
+[Unit]
+Description=Neon Dispatch legolvasottabb hírek félóránként
+
+[Timer]
+# 2026-11-25: az OnBootSec+OnUnitActiveSec újraindítás után „elapsed” állapotban ragadt (03:28 óta nem futott),
+# ezért naptár szerinti indítás: óránként :05 és :35-kor, kimaradt futás pótlásával
+OnStartupSec=3min
+OnCalendar=*:05/30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

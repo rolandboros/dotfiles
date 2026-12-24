@@ -1,0 +1,12 @@
+claude-desktop
+coolercontrol-bin
+drawio-desktop-bin
+google-chrome
+mpvpaper
+obs-pipewire-audio-capture-git
+piper-tts-bin
+sddm-astronaut-theme
+spotify
+vesktop-bin
+visual-studio-code-bin
+yay

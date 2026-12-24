@@ -1,0 +1,8 @@
+[Unit]
+Description=Neon Dispatch – legolvasottabb hírek gyűjtése
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/python3 -I %h/.local/share/neon-dispatch/popular.py

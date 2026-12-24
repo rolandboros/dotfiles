@@ -1,0 +1,10 @@
+[Unit]
+Description=Neon Dispatch forrás-állapot ellenőrzés naponta
+
+[Timer]
+OnCalendar=*-*-* 07:00
+OnStartupSec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

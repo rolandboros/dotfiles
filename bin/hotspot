@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Windows-szerű mobil hotspot: megosztja a gép éppen használt internetkapcsolatát
+# (bármilyen Wi-Fi, ethernet, USB-tethering, VPN…) egy saját Wi-Fi-hálózaton.
+#
+# A hotspot egy virtuális "ap0" interfészen fut ugyanazon a kártyán, a
+# NetworkManager "shared" módjával (dnsmasq + NAT a default route felé).
+#
+# Korlát: a kártya egyszerre csak egy csatornán lehet, és az Intel kártya
+# 5 GHz-en ("No IR" csatornákon) nem sugározhat. Ezért:
+#   - 2,4 GHz-es Wi-Fi-n:       a hotspot ugyanazon a csatornán indul.
+#   - 5 GHz-es Wi-Fi-n:         ha a router 2,4 GHz-en is sugároz, a gép a hotspot
+#                               idejére átáll arra (ugyanazzal a jelszóval).
+#   - más uplinken (pl. kábel): a Wi-Fi-kliens a hotspot idejére lekapcsol (ha
+#                               5 GHz-en volt), a hotspot a 6-os csatornán megy.
+# Kikapcsoláskor minden visszaáll az eredetire.
+#
+# Használat: hotspot on | off | toggle | gui | status | pass
+# (gui = toggle asztali értesítéssel, a Hyprland SUPER+ALT+H billentyűjéhez)
+set -euo pipefail
+
+PHY_IF="wlp9s0f0"     # a fizikai Wi-Fi interfész
+AP_IF="ap0"           # a hotspot virtuális interfésze
+CON="Hotspot"         # a hotspot NetworkManager-kapcsolatának neve
+SSID="Arch-Hotspot"
+DEFAULT_CH=6          # csatorna, ha a Wi-Fi-kliens nem köt meg semmit
+STATE="${XDG_RUNTIME_DIR:-/tmp}/hotspot.state"
+
+die() { echo "Hiba: $*" >&2; exit 1; }
+has_con() { nmcli -t -f NAME con show | grep -qxF "$1"; }
+hotspot_active() { nmcli -t -f NAME con show --active | grep -qxF "$CON"; }
+sta_channel() { iw dev "$PHY_IF" link 2>/dev/null | awk '/freq:/{f=int($2)} END{if(f) print (f<3000 ? (f==2484?14:(f-2407)/5) : (f-5000)/5)}'; }
+sta_bssid() { iw dev "$PHY_IF" link 2>/dev/null | awk '/^Connected to/{print toupper($3)}'; }
+sta_con() { nmcli -g GENERAL.CONNECTION dev show "$PHY_IF" 2>/dev/null; }
+uplink_dev() { ip route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
+
+# Az "5G/5GHz/2.4G" jelölések nélküli SSID, a testvérhálózat felismeréséhez.
+norm_ssid() { sed -E 's/[-_ ]?(5|2[.,]?4) ?(G|GHz)?([-_ ]|$)/\3/Ig; s/[-_ ]+$//' <<<"$1" | tr 'A-Z' 'a-z'; }
+
+ensure_hotspot_con() {
+    has_con "$CON" && return
+    local pass
+    pass=$(set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 12)
+    nmcli con add type wifi ifname "$AP_IF" con-name "$CON" autoconnect no ssid "$SSID" \
+        802-11-wireless.mode ap 802-11-wireless.band bg ipv4.method shared ipv6.method ignore \
+        wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$pass" wifi-sec.proto rsn \
+        wifi-sec.pairwise ccmp wifi-sec.group ccmp wifi-sec.pmf disable >/dev/null
+    echo "Létrehoztam a '$CON' kapcsolatot (SSID: $SSID)."
+}
+
+# Ugyanannak a routernek a 2,4 GHz-es hálózata: azonos BSSID-előtag (első 5 bájt)
+# vagy azonos SSID a sávjelölés nélkül. Kimenet: "SSID" (a legerősebb jelű).
+find_24_sibling() {
+    local bssid="$1" ssid="$2" prefix n
+    prefix="${bssid:0:14}"
+    n=$(norm_ssid "$ssid")
+    nmcli -t -e no -f SSID,BSSID,CHAN,SIGNAL dev wifi list ifname "$PHY_IF" --rescan yes 2>/dev/null |
+    # BSSID-ben is van ':', ezért jobbról bontunk
+    awk -F: -v OFS='\t' '{ sig=$NF; ch=$(NF-1); b=$(NF-7)":"$(NF-6)":"$(NF-5)":"$(NF-4)":"$(NF-3)":"$(NF-2);
+                           s=$1; for(i=2;i<=NF-8;i++) s=s":"$i; print s, toupper(b), ch, sig }' |
+    while IFS=$'\t' read -r s b ch sig; do
+        [[ -n "$s" && "$ch" -le 14 ]] || continue
+        if [[ "${b:0:14}" == "$prefix" || ( -n "$n" && "$(norm_ssid "$s")" == "$n" ) ]]; then
+            echo "$sig	$s"
+        fi
+    done | sort -rn | head -1 | cut -f2
+}
+
+# Csatlakozás a testvérhálózatra; ha nincs rá profil, az eredeti jelszavával készül egy
+# (autoconnect=no, így magától soha nem fog rá csatlakozni).
+switch_to_sibling() {
+    local orig="$1" sib="$2" created=0 psk
+    if ! has_con "$sib"; then
+        [[ "$(nmcli -g 802-11-wireless-security.key-mgmt con show "$orig")" == wpa-psk ]] ||
+            die "a(z) '$orig' nem jelszavas (WPA-PSK) hálózat, nem tudok profilt készíteni a '$sib' hálózathoz."
+        psk=$(nmcli -s -g 802-11-wireless-security.psk con show "$orig")
+        nmcli con add type wifi ifname "$PHY_IF" con-name "$sib" ssid "$sib" \
+            connection.autoconnect no 802-11-wireless.band bg \
+            wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$psk" >/dev/null
+        created=1
+    fi
+    echo "Átállás a 2,4 GHz-es '$sib' hálózatra a hotspot idejére…"
+    if ! nmcli con up "$sib" ifname "$PHY_IF" >/dev/null 2>&1; then
+        (( created )) && nmcli con delete "$sib" >/dev/null
+        nmcli con up "$orig" ifname "$PHY_IF" >/dev/null 2>&1 || true
+        die "nem sikerült csatlakozni a '$sib' hálózathoz (talán más a jelszava)."
+    fi
+}
+
+do_on() {
+    hotspot_active && { echo "A hotspot már fut."; return; }
+    local up orig="" ch bssid sib action=none
+    up=$(uplink_dev)
+    [[ -n "$up" && "$up" != "$AP_IF" ]] || die "nincs internetkapcsolat, amit meg lehetne osztani."
+
+    ch=$(sta_channel)
+    if [[ -n "$ch" ]]; then
+        orig=$(sta_con)
+        if (( ch > 14 )); then
+            if [[ "$up" == "$PHY_IF" ]]; then
+                bssid=$(sta_bssid)
+                sib=$(find_24_sibling "$bssid" "$(iw dev "$PHY_IF" link | sed -n 's/^\s*SSID: //p')")
+                [[ -n "$sib" ]] || die "a(z) '$orig' 5 GHz-es hálózat, és nem találtam hozzá 2,4 GHz-es párt.
+Az Intel kártya 5 GHz-en nem tud hotspotot sugározni, miközben csatlakozik.
+Csatlakozz egy 2,4 GHz-es hálózatra, vagy dugd be a kábelt / USB-tetheringet."
+                switch_to_sibling "$orig" "$sib"
+                action=switched
+            else
+                echo "A netet a(z) $up adja, ezért a Wi-Fi-kliens ($orig) a hotspot idejére lekapcsol."
+                nmcli dev disconnect "$PHY_IF" >/dev/null
+                action=disconnected
+            fi
+            if [[ "$action" == disconnected ]]; then ch=$DEFAULT_CH; else ch=$(sta_channel); fi
+        fi
+    else
+        ch=$DEFAULT_CH
+    fi
+
+    # Amíg a hotspot fut, a kliens ne csatlakozzon magától más (pl. 5 GHz-es) hálózatra.
+    local autoc
+    autoc=$(nmcli -g GENERAL.AUTOCONNECT dev show "$PHY_IF")
+    nmcli dev set "$PHY_IF" autoconnect no
+    printf 'ORIG=%q\nACTION=%q\nAUTOCONNECT=%q\n' "$orig" "$action" "$autoc" >"$STATE"
+
+    if ! ip link show "$AP_IF" &>/dev/null; then
+                sudo -n /usr/local/bin/hotspot-iface add
+        for _ in {1..20}; do
+            nmcli -t -f DEVICE,STATE dev | grep -q "^$AP_IF:disconnected" && break
+            sleep 0.5
+        done
+    fi
+
+    ensure_hotspot_con
+    nmcli con modify "$CON" 802-11-wireless.band bg 802-11-wireless.channel "$ch"
+    if ! nmcli con up "$CON" ifname "$AP_IF" >/dev/null; then
+        echo "A hotspot nem indult el, visszaállítom az eredeti állapotot." >&2
+        do_off >/dev/null
+        exit 1
+    fi
+    echo
+    echo "Hotspot fut: SSID '$SSID', csatorna $ch, megosztott kapcsolat: $up."
+    echo "Jelszó: $(nmcli -s -g 802-11-wireless-security.psk con show "$CON")"
+}
+
+do_off() {
+    nmcli con down "$CON" &>/dev/null || true
+    if ip link show "$AP_IF" &>/dev/null; then
+        sudo -n /usr/local/bin/hotspot-iface del
+    fi
+    if [[ -f "$STATE" ]]; then
+        local ORIG="" ACTION=none AUTOCONNECT=yes
+        source "$STATE"
+        nmcli dev set "$PHY_IF" autoconnect "$AUTOCONNECT" || true
+        if [[ "$ACTION" != none && -n "$ORIG" ]]; then
+            echo "Visszaállás az eredeti hálózatra ($ORIG)…"
+            nmcli con up "$ORIG" ifname "$PHY_IF" >/dev/null ||
+                echo "Nem sikerült visszacsatlakozni a(z) '$ORIG' hálózatra." >&2
+        fi
+        rm -f "$STATE"
+    fi
+    echo "Hotspot leállítva."
+}
+
+case "${1:-status}" in
+on)     do_on ;;
+off)    do_off ;;
+toggle) if hotspot_active; then do_off; else do_on; fi ;;
+gui)    # billentyűről: a kimenet asztali értesítésként jelenik meg
+    if out=$("$0" toggle 2>&1); then urg=normal; else urg=critical; fi
+    notify-send -a "Hotspot" -u "$urg" -i network-wireless-hotspot -t 6000 "Hotspot" "$(grep -v '^$' <<<"$out")" ;;
+pass)   nmcli -s -g 802-11-wireless-security.psk con show "$CON" ;;
+status)
+    if hotspot_active; then
+        echo "A hotspot fut: '$SSID', csatorna $(iw dev "$AP_IF" info | awk '/channel/{print $2}'), uplink: $(uplink_dev)."
+    else
+        echo "A hotspot nem fut."
+    fi
+    ;;
+*) echo "Használat: hotspot on | off | toggle | status | pass" >&2; exit 2 ;;
+esac

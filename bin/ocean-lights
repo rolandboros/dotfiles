@@ -1,0 +1,15 @@
+#!/bin/sh
+# A zenére villogó háttérfények ki/be kapcsolása (Super+Alt+F).
+#   ocean-lights          – váltás
+#   ocean-lights on|off   – be / ki
+# Kikapcsolva a hátterek állóképen maradnak; a zene ugyanúgy szól (a hangkésleltetés marad).
+F="$HOME/.config/ocean-beach/lights_off"
+mkdir -p "$(dirname "$F")"
+case "$1" in
+    on)  rm -f "$F" ;;
+    off) : > "$F" ;;
+    *)   if [ -e "$F" ]; then rm -f "$F"; else : > "$F"; fi ;;
+esac
+if [ -e "$F" ]; then msg="Kikapcsolva – a háttér nem villog"; else msg="Bekapcsolva – a háttér villog a zenére"; fi
+echo "$msg"
+command -v notify-send >/dev/null && notify-send -a "Ocean Beach" -t 1500 "Ocean Beach fények" "$msg"

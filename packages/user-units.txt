@@ -1,0 +1,15 @@
+battery-notify.service
+headphone-jack-switch.service
+neon-dispatch-feeds.service
+neon-dispatch-summarizer.service
+neon-dispatch-web.service
+pipewire-pulse.service
+pipewire.service
+vm-mssql-watch.service
+wireplumber.service
+xdg-user-dirs.service
+gnome-keyring-daemon.socket
+p11-kit-server.socket
+pipewire-pulse.socket
+pipewire.socket
+neon-dispatch-health.timer

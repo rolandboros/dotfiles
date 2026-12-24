@@ -1,0 +1,46 @@
+#!/bin/sh
+# WoW-mód: játék közben minden háttér-látványosság szünetel, hogy ne egyen CPU-t/GPU-t.
+#   wow-mode on      – elmenti a mostani állapotot, kikapcsol: villogás, dalszöveg, borító-értesítés,
+#                      és megállítja a háttérvideókat
+#   wow-mode off     – visszaállítja pontosan azt, ami a bekapcsolás előtt volt
+#   wow-mode         – váltás (Super+Alt+W)
+# A wow-launch magától hívja: a WoW indulásakor "on", kilépéskor "off".
+D="$HOME/.config/ocean-beach"
+SAVED="$D/wowmode_saved"     # ha létezik: a WoW-mód aktív; benne a korábban is kikapcsolt dolgok
+FLAGS="lights_off lyrics_off cover_off"
+mkdir -p "$D"
+
+mpv_all() {   # parancs mindkét háttérlejátszónak
+    for s in mpvpaper.sock mpvpaper-hdmi.sock; do
+        [ -S "$XDG_RUNTIME_DIR/$s" ] && printf '%s\n' "$1" | socat -t 1 - "UNIX-CONNECT:$XDG_RUNTIME_DIR/$s" >/dev/null 2>&1
+    done
+}
+notify() { command -v notify-send >/dev/null && notify-send -a "Ocean Beach" -t 2000 "WoW-mód" "$1"; }
+
+mode=$1
+[ -z "$mode" ] && { [ -e "$SAVED" ] && mode=off || mode=on; }
+
+case "$mode" in
+    on)
+        [ -e "$SAVED" ] && exit 0                     # már aktív – a mentett állapotot nem írjuk felül
+        : > "$SAVED"
+        for f in $FLAGS; do
+            [ -e "$D/$f" ] && echo "$f" >> "$SAVED"   # ami eleve ki volt kapcsolva
+            : > "$D/$f"
+        done
+        sleep 1                                       # a szkriptek levették a rétegeiket
+        mpv_all '{"command":["set_property","loop-file","no"]}'
+        mpv_all '{"command":["set_property","pause",true]}'
+        notify "Bekapcsolva – a háttér szünetel játék közben"
+        ;;
+    off)
+        [ -e "$SAVED" ] || exit 0
+        for f in $FLAGS; do
+            grep -qx "$f" "$SAVED" || rm -f "$D/$f"   # csak azt kapcsoljuk vissza, ami előtte be volt
+        done
+        rm -f "$SAVED"
+        mpv_all '{"command":["set_property","pause",false]}'
+        notify "Kikapcsolva – visszaállt a háttér"
+        ;;
+    *) echo "használat: $0 [on|off]" >&2; exit 1 ;;
+esac

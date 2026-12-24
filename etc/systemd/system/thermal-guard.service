@@ -1,0 +1,11 @@
+[Unit]
+Description=CPU hőmérséklet-őr (84 °C alatt tartja a csomagot RAPL-korláttal és ventilátorral)
+After=multi-user.target cpu-throttle.service
+
+[Service]
+ExecStart=/usr/local/bin/thermal-guard
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

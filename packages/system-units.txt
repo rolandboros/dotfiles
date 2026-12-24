@@ -1,0 +1,15 @@
+bluetooth.service
+coolercontrold.service
+cpu-throttle.service
+libvirtd.service
+lm_sensors.service
+NetworkManager-dispatcher.service
+NetworkManager-wait-online.service
+NetworkManager.service
+postgresql.service
+sddm.service
+systemd-resolved.service
+systemd-timesyncd.service
+tailscaled.service
+thermal-guard.service
+tlp.service

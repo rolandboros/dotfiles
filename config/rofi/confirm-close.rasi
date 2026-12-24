@@ -1,0 +1,87 @@
+/*
+ * Kompakt bezárás-megerősítő (confirm-close.sh) – a minimal-gray.rasi párja.
+ * Szürke-fekete, az fnott értesítések formájára (2px keret, 12px lekerekítés).
+ */
+
+* {
+    bg:       #121212f0;
+    bg-solid: #121212;
+    btn:      #1c1c1c;
+    btn-sel:  #2e2e2e;
+    border:   #3a3a3a;
+    fg:       #e6e6e6;
+    fg-dim:   #8a8a8a;
+
+    font:             "Roboto 11";
+    background-color: transparent;
+    text-color:       @fg;
+}
+
+window {
+    width:            300px;
+    padding:          16px 20px;
+    border:           2px;
+    border-color:     @border;
+    border-radius:    12px;
+    background-color: @bg;
+}
+
+mainbox {
+    spacing:  12px;
+    children: [ "header", "listview" ];
+}
+
+header {
+    orientation: horizontal;
+    spacing:     12px;
+    children:    [ "icon-app", "message" ];
+}
+
+icon-app {
+    size:           32px;
+    expand:         false;
+    vertical-align: 0.5;
+}
+
+message {
+    expand:         true;
+    vertical-align: 0.5;
+}
+
+textbox {
+    expand:         true;
+    vertical-align: 0.5;
+    text-color:     @fg;
+}
+
+listview {
+    columns:      2;
+    lines:        1;
+    spacing:      8px;
+    fixed-height: false;
+    scrollbar:    false;
+}
+
+element {
+    padding:          8px 0;
+    border-radius:    8px;
+    background-color: @btn;
+    text-color:       @fg-dim;
+    cursor:           pointer;
+}
+
+element selected {
+    background-color: @btn-sel;
+    text-color:       @fg;
+}
+
+element-text {
+    font:             "Roboto Condensed Medium 11";
+    horizontal-align: 0.5;
+    text-color:       inherit;
+    cursor:           inherit;
+}
+
+element-icon {
+    enabled: false;
+}

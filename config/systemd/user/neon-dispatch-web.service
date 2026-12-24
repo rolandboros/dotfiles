@@ -1,0 +1,14 @@
+[Unit]
+Description=Neon Dispatch – hálózati webszerver (LAN/tablet, :8088)
+After=network-online.target neon-dispatch-summarizer.service
+Wants=neon-dispatch-summarizer.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.local/share/neon-dispatch/gateway.py
+Environment=ND_LISTEN=0.0.0.0
+Environment=ND_LISTEN_PORT=8088
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
