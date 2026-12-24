@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=GTA 2 (kontrollerrel)
+Exec=/home/Roland/Main/Jatekok/antimicrox/gta2-kontrollerrel.sh
+Icon=/home/Roland/.local/share/wineprefixes/gta2/drive_c/games/GTA2/rockstar.ico
+Categories=Game;
+Terminal=false

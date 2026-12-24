@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Grand Theft Auto
+Comment=Grand Theft Auto 1 - Definitive Retro Edition
+Icon=gta1
+Path=/home/Roland/Main/Jatekok/GTA1_DRE_2.05_PL
+Exec=env WINEPREFIX=/home/Roland/Main/Jatekok/wineprefixes/gta1 WINEDLLOVERRIDES="ddraw=n,b" wine GTA1.exe
+Terminal=false
+Categories=Game;

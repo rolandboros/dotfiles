@@ -59,6 +59,13 @@ chmod +x ~/.local/bin/* 2>/dev/null || true
 say "Háttérképek / videók"
 rsync -a "$REPO/wallpapers/" ~/Pictures/wallpapers/
 
+say "Indítók (GTA stb.) és ikonok"
+mkdir -p ~/.local/share/applications ~/.local/share/icons
+rsync -a "$REPO/launchers/applications/" ~/.local/share/applications/
+rsync -a "$REPO/launchers/icons/" ~/.local/share/icons/
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q ~/.local/share/icons/hicolor 2>/dev/null || true
+echo "A játékfájlok NEM részei a repónak: másold vissza ~/Main/Jatekok alá (GTA1, Vice City...) és a wineprefixes mappát."
+
 say "Shell-fájlok"
 for f in .bashrc .bash_profile; do
   [ -f "$REPO/$f" ] || continue

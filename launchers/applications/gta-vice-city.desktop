@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GTA Vice City
+Exec=/home/Roland/.local/bin/gta-vc
+Path=/home/Roland/Main/Jatekok/Vice City
+Icon=applications-games
+Categories=Game;
+Terminal=false

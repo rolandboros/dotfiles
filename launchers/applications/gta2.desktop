@@ -1,0 +1,10 @@
+[Desktop Entry]
+NoDisplay=true
+Type=Application
+Name=GTA 2
+Comment=Grand Theft Auto 2 (GTAMP v11.44, Wine)
+Exec=/home/Roland/.local/bin/gta2.sh
+Icon=gta2
+Terminal=false
+Categories=Game;ActionGame;
+StartupWMClass=gta2.exe
